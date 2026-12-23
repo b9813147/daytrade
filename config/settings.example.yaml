@@ -1,0 +1,85 @@
+# 現股當沖系統設定。複製成 settings.yaml 後再修改（settings.yaml 不進 Git）。
+# 密鑰（API Key、憑證、Telegram）放在 .env，不要寫在這裡。
+
+trading:
+  capital_twd: 1000000          # 投入資金（元），用來計算單日虧損上限
+  live_orders_enabled: false    # 正式環境自動下單。false：正式環境只發訊號、不下單；模擬環境一律會下單
+  allow_short: true             # 允許先賣後買（做空）。帳戶要有現股當沖資格；不能先賣的股票系統會自動跳過
+  entry_timeout_s: 20           # 進場限價單幾秒沒成交就刪單，不追價
+  exit_reprice_s: 5             # 出場單幾秒沒成交就往對手價多靠一檔
+  exit_max_reprice: 3           # 改價幾次後改送市價
+  market_exit_type: MKT         # 最後手段：市價
+  adopt_stop_pct: 1.5           # 接管外部部位時的預設停損 %
+
+# 監控清單：直接填股票代號（要加引號，避免 0050 這類代號被讀成數字）。一律整張（1000 股）下單。
+# 注意：高價股一張金額很大（例如台積電一張超過百萬），請配合 capital_twd 與券商交易額度挑選。
+watchlist:
+  - {code: "2330", note: 台積電}
+  - {code: "2317", note: 鴻海}
+  - {code: "2303", note: 聯電}
+
+strategies:
+  - name: orb_vwap
+    enabled: true
+    params:
+      or_minutes: 15            # 開盤區間長度（分鐘，從 09:00 起算）
+      vol_lookback: 10          # 量能比較的 K 棒數
+      vol_mult: 1.5             # 量能要達均量幾倍
+      stop_pct: 1.0             # 停損 %（與開盤區間另一端取較近者）
+      reward_risk: 2.0          # 停利 = 風險 × 這個倍數
+      vwap_exit_buffer_pct: 0.2 # 反向穿越 VWAP 超過這個 % 就出場
+      last_entry: "12:30"       # 這個時間之後不再產生進場訊號
+
+risk:                           # 起始建議值，正式上線前依資金規模調整；盤中只能調得更保守
+  max_slippage_ticks: 2
+  max_qty_per_order: 1
+  max_positions_per_code: 1
+  max_stops_per_code: 2
+  min_best_level_qty: 2
+  min_volume_5m: 20
+  max_open_positions: 3
+  max_margin_usage_pct: 50      # 券商交易額度使用率上限 %
+  max_daily_loss_pct: 2.0
+  max_trades_per_day: 20
+  max_consecutive_losses: 4
+  pause_minutes: 30
+  stale_quote_seconds: 10
+  order_ack_timeout_s: 5
+  max_orders_per_minute: 10
+
+schedule:                       # 以期交所與證交所當時公告的交易時段為準
+  preopen: "07:30"
+  subscribe: "08:30"
+  futures_open: "08:45"         # 盤前觀察（名稱沿用舊版）
+  stock_open: "09:00"
+  trading_start: "09:05"
+  exit_only: "13:00"
+  flatten_1: "13:15"            # 13:25 起是收盤集合競價，一定要在這之前平完
+  flatten_2: "13:18"
+  flatten_3: "13:21"            # 改送市價
+  verify: "13:35"
+  post: "13:45"
+  closed: "18:00"
+
+costs:
+  fee_rate: 0.001425            # 手續費率，買賣各收一次
+  fee_discount: 1.0             # 手續費折扣：例如 2.8 折填 0.28，請依你跟永豐談的折扣修改
+  fee_min: 20                   # 每筆最低手續費（元）
+  tax_rate: 0.0015              # 證交稅，只有賣出收；現股當沖減半為 0.15%（以財政部公告為準）
+  slippage_ticks_backtest: 1    # 回測與重播假設的滑價檔數
+
+market:
+  near_threshold: 0.8           # 條件達成度超過多少列入「接近條件」
+  record_ticks: true            # 實盤時把 tick 存到 data/ticks/，之後可重播
+
+notify:
+  urgent_repeat_seconds: 60
+  urgent_max_repeats: 15
+  heartbeat_alert_seconds: 120
+
+api:
+  host: 127.0.0.1               # 只在本機開放；手機要連請用 Tailscale 之類的 VPN，不要直接對外開放
+  port: 8100
+  cors_origins: ["http://localhost:5173"]
+
+data_dir: data

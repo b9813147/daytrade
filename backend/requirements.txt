@@ -1,0 +1,9 @@
+shioaji>=1.2
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pyyaml>=6.0
+python-dotenv>=1.0
+httpx>=0.27
+pyotp>=2.9
+tzdata
+pytest>=8.0

@@ -1,0 +1,13 @@
+.env
+config/settings.yaml
+data/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+config/settings.yaml.bak
+*.log
+.idea/
+.DS_Store
