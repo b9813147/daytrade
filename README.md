@@ -1,4 +1,4 @@
-# futures_daytrade：現股當沖自動交易系統
+# daytrade：現股當沖自動交易系統
 
 （資料夾名稱沿用最早的期貨版，現在交易的是**股票現股當沖**。）只做當沖、只交易自己的帳戶，透過永豐金 Shioaji API 下單，手機用 Vue PWA 看狀態、按緊急停止。
 
@@ -12,7 +12,7 @@
 ## 快速開始
 
 ```bash
-cd futures_daytrade
+cd daytrade
 cp .env.example .env                                 # 填 Shioaji 金鑰、Telegram、DASHBOARD_TOKEN
 cp config/settings.example.yaml config/settings.yaml # 監控清單、風控參數
 # config/holidays.csv 請依證交所公告填入今年的平日休市日
@@ -51,7 +51,7 @@ DASHBOARD_TOKEN=demo python -m app replay --demo --serve
 ## 架構
 
 ```
-futures_daytrade/
+daytrade/
 ├── backend/
 │   ├── app/
 │   │   ├── broker/        # Broker 介面、Shioaji 實作、模擬券商、限速器

@@ -1,4 +1,4 @@
-"""命令列入口：cd futures_daytrade/backend 後執行 python -m app <指令>。
+"""命令列入口：cd daytrade/backend 後執行 python -m app <指令>。
 
   check         登入券商，檢查股票、庫存、交易額度、憑證、流量、休市日
   run           實盤（依 SHIOAJI_SIMULATION 決定模擬或正式環境）＋ API 與前端
@@ -265,7 +265,7 @@ def cmd_check(args, settings: Settings, secrets: Secrets) -> None:
 def cmd_totp_setup(args, settings: Settings, secrets: Secrets) -> None:
     import pyotp
     secret = pyotp.random_base32()
-    uri = pyotp.TOTP(secret).provisioning_uri(name="futures-daytrade", issuer_name="FuturesDaytrade")
+    uri = pyotp.TOTP(secret).provisioning_uri(name="daytrade", issuer_name="DayTrade")
     print("把下面這行加到 .env：")
     print(f"DASHBOARD_TOTP_SECRET={secret}")
     print("\n再用 Google Authenticator 之類的 App 加入這個金鑰（或把下面的網址轉成 QR code 掃描）：")

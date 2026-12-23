@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[2]          # futures_daytrade/
+ROOT = Path(__file__).resolve().parents[2]          # daytrade/
 DEFAULT_SETTINGS = ROOT / "config" / "settings.yaml"
 EXAMPLE_SETTINGS = ROOT / "config" / "settings.example.yaml"
 
