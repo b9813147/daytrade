@@ -1,0 +1,457 @@
+<template>
+  <div class="page">
+    <template v-if="source === 'file'">
+    <h2>下載 K 棒</h2>
+    <div class="card">
+      <p v-if="opt && !opt.can_fetch" class="small muted">目前沒有連 Shioaji（例如重播模式），不能下載。</p>
+      <div class="form">
+        <label>股票代號
+          <input v-model.trim="fetchForm.code" list="bt-codes" placeholder="例如 2330" inputmode="numeric" />
+          <datalist id="bt-codes">
+            <option v-for="w in opt?.watchlist || []" :key="w.code" :value="w.code">{{ w.note }}</option>
+          </datalist>
+        </label>
+        <div class="two">
+          <label>開始<input v-model="fetchForm.start" type="date" /></label>
+          <label>結束<input v-model="fetchForm.end" type="date" /></label>
+        </div>
+      </div>
+      <p v-if="fetchMsg" :class="fetchErr ? 'error' : 'small ok'">{{ fetchMsg }}</p>
+      <button class="btn wide" :disabled="!opt?.can_fetch || fetching || !fetchForm.code" @click="doFetch">
+        {{ fetching ? '下載中…' : '下載 1 分 K' }}
+      </button>
+      <p class="small muted">只保留一般交易時段（09:00–13:30）。</p>
+    </div>
+    </template>
+
+    <h2>回測設定</h2>
+    <div class="card">
+      <div v-if="!opt" class="empty">載入中…</div>
+      <div v-else class="form">
+        <div class="seg">
+          <button :class="{ on: source === 'screened' }" @click="setSource('screened')">系統選股</button>
+          <button :class="{ on: source === 'watchlist' }" @click="setSource('watchlist')">監控清單</button>
+          <button :class="{ on: source === 'file' }" @click="setSource('file')">單一 K 棒檔</button>
+        </div>
+        <template v-if="source === 'file'">
+          <div v-if="!opt.files.length" class="empty">還沒有 K 棒檔，請先在上面下載</div>
+          <template v-else>
+            <label>K 棒檔
+              <select v-model="form.file" @change="onFile">
+                <option v-for="f in opt.files" :key="f.name" :value="f.name">
+                  {{ f.name }}（{{ f.trading_days }} 天）
+                </option>
+              </select>
+            </label>
+            <div v-if="file" class="small muted">
+              {{ file.codes.join('、') }}　{{ file.first_day }} ～ {{ file.last_day }}　{{ file.rows.toLocaleString() }} 根
+            </div>
+          </template>
+        </template>
+        <p v-else-if="source === 'watchlist'" class="small muted">
+          每天都回測監控清單的 {{ opt.watchlist.length }} 檔：{{ opt.watchlist.map((w) => w.code).join('、') || '（清單是空的）' }}。
+          需要的 1 分 K 會自動從永豐下載並存在本機。
+        </p>
+        <template v-else>
+          <p class="small muted">
+            每個交易日只用<strong>前一個交易日（含）以前</strong>的資料跑選股（不偷看未來），當天只交易選出來的股票。
+            條件用「個股 → 選股 → 條件」的設定。需要的 1 分 K 會自動下載並存在本機，第一次會比較久。
+          </p>
+          <div class="kinds">
+            <label v-for="(label, k) in opt.screener_kinds" :key="k" class="check">
+              <input v-model="kinds" type="checkbox" :value="k" /> {{ label }}
+            </label>
+          </div>
+          <label class="check"><input v-model="volumeFilters" type="checkbox" /> 弱勢型／摸頭型加上量能條件</label>
+        </template>
+        <div class="two">
+          <label>開始{{ source === 'file' ? '（可空白）' : '' }}<input v-model="form.start" type="date" :min="source === 'file' ? file?.first_day : null" :max="source === 'file' ? file?.last_day : null" /></label>
+          <label>結束{{ source === 'file' ? '（可空白）' : '' }}<input v-model="form.end" type="date" :min="source === 'file' ? file?.first_day : null" :max="source === 'file' ? file?.last_day : null" /></label>
+        </div>
+        <div class="two">
+          <label>調參／驗證切分日<input v-model="form.split" type="date" :min="file?.first_day" :max="file?.last_day" /></label>
+          <label>每張股數<input v-model.number="form.multiplier" inputmode="numeric" /></label>
+        </div>
+        <p class="small muted">
+          切分日（含）以前的資料拿來調參數，之後的只拿來驗證；兩段都賺才比較可信。
+          一律整張下單（1000 股）；監控清單有另外填股數的以清單為準。
+        </p>
+
+        <div v-for="s in strategies" :key="s.name" class="strategy">
+          <div class="row">
+            <strong>{{ s.label }}</strong>
+            <span class="row gap">
+              <button class="btn small" @click="resetParams(s)">還原</button>
+              <label class="check"><input v-model="s.on" type="checkbox" /> 啟用</label>
+            </span>
+          </div>
+          <div class="params">
+            <label v-for="(v, k) in s.values" :key="k" :class="{ changed: String(v) !== String(s.base[k]) }">
+              <span>{{ paramLabels[k] || k }}</span>
+              <select v-if="typeof s.base[k] === 'boolean'" v-model="s.values[k]">
+                <option :value="true">是</option>
+                <option :value="false">否</option>
+              </select>
+              <input v-else v-model="s.values[k]" :inputmode="typeof s.base[k] === 'number' ? 'decimal' : 'text'" />
+            </label>
+          </div>
+        </div>
+        <p class="small muted">
+          風控參數用設定頁目前的值；滑價假設 {{ opt.slippage_ticks }} 檔。這裡改的參數只影響這次回測，不會改到實盤。
+        </p>
+      </div>
+      <p v-if="runErr" class="error">{{ runErr }}</p>
+      <button class="btn primary wide" :disabled="!canRun || running" @click="run">
+        {{ running ? `${progress || '回測中…'}（${elapsed} 秒）` : '開始回測' }}
+      </button>
+    </div>
+
+    <template v-if="result">
+      <div class="row">
+        <h2>回測結果</h2>
+        <select v-if="result.summary.train" v-model="part" class="range">
+          <option value="all">全部</option>
+          <option value="train">調參期</option>
+          <option value="validation">驗證期</option>
+        </select>
+      </div>
+      <div class="small muted meta">
+        {{ result.meta.file }}　{{ result.meta.start }} ～ {{ result.meta.end }}　共 {{ result.days }} 天
+        <span v-if="result.meta.split">　切分 {{ result.meta.split }}</span>
+      </div>
+      <p v-if="result.meta.data_note" class="small note">{{ result.meta.data_note }}</p>
+      <div class="grid">
+        <div v-for="c in cards" :key="c.label" class="card stat">
+          <div class="muted small">{{ c.label }}</div>
+          <div class="num v" :class="c.cls">{{ c.value }}</div>
+        </div>
+      </div>
+      <div v-if="result.summary.train" class="card small compare">
+        <div class="row"><span class="muted">調參期</span>
+          <span class="num" :class="pnlClass(result.summary.train.net)">{{ money(result.summary.train.net) }}</span>
+          <span class="num muted">{{ result.summary.train.trades }} 筆・勝率 {{ pct(result.summary.train) }}</span></div>
+        <div class="row"><span class="muted">驗證期</span>
+          <span class="num" :class="pnlClass(result.summary.validation.net)">{{ money(result.summary.validation.net) }}</span>
+          <span class="num muted">{{ result.summary.validation.trades }} 筆・勝率 {{ pct(result.summary.validation) }}</span></div>
+      </div>
+
+      <h2>每日淨損益</h2>
+      <div class="card">
+        <svg v-if="daily.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" aria-label="回測每日淨損益">
+          <line :x1="0" :x2="W" :y1="zero" :y2="zero" class="axis-line" />
+          <line v-if="splitX !== null" :x1="splitX" :x2="splitX" y1="0" :y2="H" class="split-line" />
+          <rect v-for="(d, i) in daily" :key="d.trade_date" :x="i * bw + bw * 0.1" :width="Math.max(1, bw * 0.8)"
+                :y="d.net >= 0 ? y(d.net) : zero" :height="Math.abs(y(d.net) - zero)"
+                :class="d.net >= 0 ? 'u' : 'd'"><title>{{ d.trade_date }} {{ money(d.net) }}（{{ d.trades }} 筆）</title></rect>
+          <polyline :points="cumPts" class="cum" />
+        </svg>
+        <div v-else class="empty">沒有資料</div>
+        <div class="small muted">長條：每日淨損益（紅賺綠賠）　線：累計<span v-if="splitX !== null">　虛線：切分日</span></div>
+      </div>
+
+      <template v-if="result.rejected">
+        <h2>被風控擋下的訊號（{{ result.rejected }} 個）</h2>
+        <div class="card list small">
+          <div v-for="r in result.rejected_reasons" :key="r.reason" class="item">
+            <span>{{ r.reason }}</span><span class="num muted">{{ r.count }}</span>
+          </div>
+        </div>
+      </template>
+
+      <template v-if="pickDays.length">
+        <h2>每天選到的股票（{{ pickDays.length }} 天）</h2>
+        <div class="card">
+          <details>
+            <summary class="small muted">展開</summary>
+            <div v-for="[d, per] in pickDays" :key="d" class="pickday small">
+              <span class="num muted">{{ d.slice(5) }}</span>
+              <span v-for="(codes, k) in per" :key="k"><b>{{ opt?.screener_kinds?.[k] || k }}</b> {{ codes.join('、') || '—' }}　</span>
+            </div>
+          </details>
+        </div>
+      </template>
+
+      <h2>交易明細（{{ result.trades.length }} 筆）</h2>
+      <div class="card">
+        <table>
+          <thead><tr><th>日期</th><th>方向</th><th class="r">進→出</th><th class="r">淨損益</th><th>原因</th></tr></thead>
+          <tbody>
+            <tr v-for="(t, i) in shownTrades" :key="i">
+              <td class="num">{{ t.trade_date.slice(5) }} <span class="muted">{{ t.entry_ts.slice(11, 16) }}</span></td>
+              <td :class="t.side === 'long' ? 'up' : 'down'">{{ t.side === 'long' ? '多' : '空' }}</td>
+              <td class="r num">{{ t.entry_price }}→{{ t.exit_price }}</td>
+              <td class="r num" :class="pnlClass(t.net)">{{ money(t.net) }}</td>
+              <td class="small">{{ t.exit_reason }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!result.trades.length" class="empty">這段期間沒有交易</div>
+        <button v-if="result.trades.length > shownTrades.length" class="btn wide" @click="showAll = true">
+          顯示全部 {{ result.trades.length }} 筆
+        </button>
+      </div>
+    </template>
+
+    <h2>過去的回測</h2>
+    <div class="card list">
+      <button v-for="r in opt?.reports || []" :key="r.name" class="item report"
+              :class="{ active: result?.meta?.report === r.name }" @click="openReport(r.name)">
+        <span>
+          <span class="num">{{ (r.created || r.name.slice(9)).replace('T', ' ').slice(0, 16) }}</span>
+          <span class="small muted"><br />{{ r.file || '命令列' }}<template v-if="r.start">　{{ r.start }} ～ {{ r.end }}</template></span>
+        </span>
+        <span class="r">
+          <span class="num" :class="pnlClass(r.summary?.net)">{{ money(r.summary?.net) }}</span>
+          <span class="small muted"><br />{{ r.summary?.trades ?? 0 }} 筆</span>
+        </span>
+      </button>
+      <div v-if="!opt?.reports?.length" class="empty">還沒有回測紀錄</div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { api, money, pnlClass } from '../store.js'
+
+const paramLabels = {
+  or_start: '開盤區間起點', or_minutes: '開盤區間分鐘', vol_lookback: '量能比較 K 棒數', vol_mult: '量能倍數',
+  stop_pct: '停損 %', reward_risk: '報酬風險比', vwap_exit_buffer_pct: 'VWAP 出場緩衝 %', min_range_ticks: '區間最少檔數',
+  last_entry: '最後進場時間', allow_long: '允許做多', allow_short: '允許做空', max_entries_per_code: '每檔每日進場次數',
+}
+
+const opt = ref(null)
+const strategies = ref([])
+const form = reactive({ file: '', start: '', end: '', split: '', multiplier: 2000 })
+const source = ref('screened')
+const kinds = ref(['weak', 'top', 'close'])
+const volumeFilters = ref(false)
+const progress = ref('')
+const canRun = computed(() => (source.value === 'file' ? !!form.file
+  : !!form.start && !!form.end && (source.value === 'watchlist' ? !!opt.value?.watchlist.length : kinds.value.length > 0)))
+
+// 監控清單／系統選股：預設回測最近一個月，切分日在三分之二處
+function setSource(src) {
+  source.value = src
+  if (src === 'file') { onFile(); return }
+  const end = new Date()
+  end.setDate(end.getDate() - 1)
+  const start = new Date(end)
+  start.setDate(start.getDate() - 30)
+  form.end = iso(end)
+  form.start = iso(start)
+  form.split = iso(new Date(start.getTime() + (end - start) * 2 / 3))
+}
+const fetchForm = reactive({ code: '', start: '', end: '' })
+const fetching = ref(false)
+const fetchMsg = ref('')
+const fetchErr = ref(false)
+const running = ref(false)
+const runErr = ref('')
+const elapsed = ref(0)
+const result = ref(null)
+const part = ref('all')
+const showAll = ref(false)
+const W = 640, H = 220
+
+const file = computed(() => opt.value?.files.find((f) => f.name === form.file))
+
+function iso(d) { return d.toISOString().slice(0, 10) }
+
+// 預設切分日：資料期間約三分之二處
+function autoSplit(f) {
+  if (!f?.first_day || !f?.last_day || f.first_day === f.last_day) return ''
+  const a = new Date(f.first_day).getTime(), b = new Date(f.last_day).getTime()
+  return iso(new Date(a + (b - a) * 2 / 3))
+}
+
+function onFile() {
+  form.start = ''
+  form.end = ''
+  form.split = autoSplit(file.value)
+}
+
+function resetParams(s) {
+  s.values = { ...s.base }
+}
+
+async function load(keepForm = false) {
+  try {
+    const o = await api('/api/backtest/options')
+    opt.value = o
+    if (!keepForm) {
+      form.multiplier = o.default_multiplier
+      strategies.value = o.strategies.map((s) => ({ ...s, on: s.enabled, base: { ...s.params }, values: { ...s.params } }))
+      if (!fetchForm.code && o.watchlist.length) fetchForm.code = o.watchlist[0].code
+      if (!fetchForm.end) {
+        const d = new Date()
+        fetchForm.end = iso(d)
+        d.setFullYear(d.getFullYear() - 1)
+        fetchForm.start = iso(d)
+      }
+    }
+    if (!o.files.some((f) => f.name === form.file)) {
+      form.file = o.files[0]?.name || ''
+      if (source.value === 'file') onFile()
+    }
+    if (!keepForm && source.value !== 'file') setSource(source.value)      // 預設日期
+  } catch (e) { runErr.value = e.message }
+}
+
+async function doFetch() {
+  fetching.value = true
+  fetchMsg.value = ''
+  fetchErr.value = false
+  try {
+    const r = await api('/api/backtest/fetch', { method: 'POST', body: { ...fetchForm } })
+    fetchMsg.value = `已下載 ${r.bars.toLocaleString()} 根 K 棒：${r.file}`
+    await load(true)
+    form.file = r.file
+    source.value = 'file'
+    onFile()
+  } catch (e) {
+    fetchMsg.value = e.message
+    fetchErr.value = true
+  } finally {
+    fetching.value = false
+  }
+}
+
+let tick
+async function run() {
+  running.value = true
+  runErr.value = ''
+  elapsed.value = 0
+  tick = setInterval(() => elapsed.value++, 1000)
+  const params = {}, enabled = {}
+  for (const s of strategies.value) {
+    enabled[s.name] = s.on
+    params[s.name] = Object.fromEntries(Object.entries(s.values).filter(([k, v]) => String(v) !== String(s.base[k])))
+  }
+  try {
+    if (source.value === 'file') {
+      result.value = await api('/api/backtest/run', {
+        method: 'POST',
+        body: { file: form.file, start: form.start || null, end: form.end || null, split: form.split || null,
+          multiplier: Number(form.multiplier) || null, params, enabled },
+      })
+    } else {
+      result.value = await runJob({ source: source.value, start: form.start, end: form.end, split: form.split || null,
+        multiplier: Number(form.multiplier) || null, params, enabled, kinds: kinds.value, volume_filters: volumeFilters.value })
+    }
+    part.value = 'all'
+    showAll.value = false
+    load(true)
+  } catch (e) {
+    runErr.value = e.message
+  } finally {
+    clearInterval(tick)
+    running.value = false
+  }
+}
+
+// 背景回測：送出後每 2 秒查一次進度
+async function runJob(body) {
+  const { job_id: id } = await api('/api/backtest/jobs', { method: 'POST', body })
+  progress.value = '準備中…'
+  try {
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 2000))
+      const j = await api(`/api/backtest/jobs/${id}`)
+      progress.value = j.progress
+      if (j.status === 'done') return j.result
+      if (j.status === 'failed') throw new Error(j.error)
+    }
+  } finally {
+    progress.value = ''
+  }
+}
+
+const pickDays = computed(() => Object.entries(result.value?.meta?.picks || {}).sort(([a], [b]) => b.localeCompare(a)))
+
+async function openReport(name) {
+  try {
+    result.value = await api(`/api/backtest/reports/${encodeURIComponent(name)}`)
+    part.value = 'all'
+    showAll.value = false
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  } catch (e) { runErr.value = e.message }
+}
+
+const pct = (s) => (s?.trades ? `${Math.round(s.win_rate * 100)}%` : '—')
+const sm = computed(() => result.value?.summary?.[part.value] || result.value?.summary?.all || {})
+const cards = computed(() => [
+  { label: '淨損益', value: money(sm.value.net), cls: pnlClass(sm.value.net) },
+  { label: '交易筆數', value: sm.value.trades ?? 0 },
+  { label: '勝率', value: pct(sm.value) },
+  { label: '獲利因子', value: sm.value.profit_factor ?? '—' },
+  { label: '平均每筆', value: money(sm.value.avg_net), cls: pnlClass(sm.value.avg_net) },
+  { label: '最大回撤', value: money(sm.value.max_drawdown), cls: sm.value.max_drawdown ? 'down' : '' },
+  { label: '總成本', value: money(sm.value.costs, false) },
+  { label: '成本占比', value: sm.value.cost_ratio != null ? `${Math.round(sm.value.cost_ratio * 100)}%` : '—' },
+  { label: '有交易天數', value: sm.value.days ?? 0 },
+])
+
+const daily = computed(() => result.value?.daily || [])
+const cum = computed(() => { let c = 0; return daily.value.map((d) => (c += d.net)) })
+const ext = computed(() => {
+  const vals = [...daily.value.map((d) => d.net), ...cum.value, 0]
+  return [Math.min(...vals), Math.max(...vals)]
+})
+const y = (v) => 10 + (H - 20) * (1 - (v - ext.value[0]) / ((ext.value[1] - ext.value[0]) || 1))
+const zero = computed(() => y(0))
+const bw = computed(() => W / Math.max(1, daily.value.length))
+const cumPts = computed(() => cum.value.map((v, i) => `${(i * bw.value + bw.value / 2).toFixed(1)},${y(v).toFixed(1)}`).join(' '))
+const splitX = computed(() => {
+  const s = result.value?.meta?.split
+  if (!s) return null
+  const i = daily.value.findIndex((d) => d.trade_date > s)
+  return i <= 0 ? null : i * bw.value
+})
+
+const shownTrades = computed(() => {
+  const t = [...(result.value?.trades || [])].reverse()           // 新的在上面
+  return showAll.value ? t : t.slice(0, 50)
+})
+
+onMounted(() => load())
+onBeforeUnmount(() => clearInterval(tick))
+</script>
+
+<style scoped>
+.form { display: flex; flex-direction: column; gap: 10px; }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.seg button { flex: 1; background: none; border: none; color: var(--muted); padding: 8px 6px; font-size: 14px; }
+.seg button.on { background: #1a2027; color: var(--text); font-weight: 600; }
+.kinds { display: flex; gap: 16px; flex-wrap: wrap; }
+.note { color: var(--warn); }
+.pickday { padding: 6px 0; border-bottom: 1px solid var(--line); line-height: 1.6; }
+.pickday:last-child { border-bottom: none; }
+.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.wide { width: 100%; margin-top: 10px; }
+.ok { color: var(--accent); margin: 8px 0; }
+.gap { gap: 8px; }
+.strategy { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 4px; }
+.params { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.params label.changed span { color: var(--warn); }
+.params input, .params select { padding: 8px 10px; }
+.form label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 14px; }
+.check input { width: auto; }
+.range { width: auto; padding: 6px 10px; }
+.meta { margin: -4px 0 10px; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+.stat { margin: 0; }
+.v { font-size: 18px; margin-top: 4px; }
+.compare .row { padding: 4px 0; }
+.compare .row > span:first-child { width: 4em; }
+.chart { width: 100%; height: auto; }
+.axis-line { stroke: #2d333b; }
+.split-line { stroke: var(--warn); stroke-dasharray: 4 4; opacity: .7; }
+.u { fill: var(--up); }
+.d { fill: var(--down); }
+.cum { fill: none; stroke: var(--accent); stroke-width: 2; }
+.report { width: 100%; background: none; border: none; border-bottom: 1px solid var(--line); text-align: left; }
+.report.active { background: #11161c; }
+.report .r { text-align: right; }
+</style>

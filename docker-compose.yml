@@ -1,0 +1,15 @@
+services:
+  futures-daytrade:
+    build: .
+    ports:
+      # 只綁本機：這個儀表板能緊急平倉、改風控參數，不要直接對外開放。手機請透過 VPN（例如 Tailscale）連線。
+      - "127.0.0.1:8100:8100"
+    volumes:
+      - ./config:/app/config
+      - ./.env:/app/.env:ro
+      - ./data:/app/data
+    environment:
+      TZ: Asia/Taipei
+      API_HOST: 0.0.0.0          # 容器內要對外聽，容器外仍然只綁 127.0.0.1
+    # 自動重啟；重啟後系統會先跟券商對帳，確認一致才恢復交易
+    restart: unless-stopped
