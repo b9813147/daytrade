@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from ..config import Secrets
 from ..core.clock import SystemClock
-from ..core.models import (Action, BrokerPosition, ContractSpec, MarginInfo, OrderStatus, PriceType, Quote,
+from ..core.models import (Action, Bar, BrokerPosition, ContractSpec, MarginInfo, OrderStatus, PriceType, Quote,
                            Side, Tick)
 from .base import Broker, BrokerError, BrokerRejected, FillEvent, OrderRequest, OrderSnapshot, OrderUpdate
 from .ratelimit import RateLimiter
@@ -172,6 +173,35 @@ class ShioajiBroker(Broker):
                 failed.append(code)
         if failed and len(failed) == len(codes):
             raise BrokerError(f"全部股票訂閱失敗：{', '.join(failed)}")
+
+    def historical_bars(self, code: str, day: date) -> List[Bar]:
+        """單次回補指定交易日的 1 分 K 棒；呼叫端負責快取，避免重複查詢。"""
+        self._query_rl.acquire()
+        try:
+            raw = self.api.kbars(self._resolve(code), start=day.isoformat(), end=day.isoformat())
+        except Exception as exc:  # noqa: BLE001
+            raise BrokerError(f"查詢 {code} 歷史 K 棒失敗：{exc}") from exc
+        data = raw if isinstance(raw, dict) else dict(raw)
+        timestamps = data.get("ts")
+        if timestamps is None:
+            return []
+        opens, highs = data.get("Open", []), data.get("High", [])
+        lows, closes, volumes = data.get("Low", []), data.get("Close", []), data.get("Volume", [])
+        amounts = data.get("Amount")
+        out = []
+        for i, ts in enumerate(timestamps):
+            # Shioaji 以台北時間編碼奈秒時間戳，並標記 K 棒結束時間。
+            end = datetime(1970, 1, 1) + timedelta(microseconds=int(ts) // 1000)
+            start = end - timedelta(minutes=1)
+            if start.date() != day:
+                continue
+            # Kbars Amount is NTD per shares while Volume and live ticks use lots; normalize to price × lots.
+            amount = float(amounts[i]) / 1000.0 if amounts is not None and amounts[i] is not None else None
+            if amount is not None and not math.isfinite(amount):
+                amount = None
+            out.append(Bar(code, start, float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i]),
+                           int(float(volumes[i])), amount))
+        return out
 
     # ---- 回呼（Shioaji 執行緒）----
     def _on_tick(self, exchange, tick) -> None:

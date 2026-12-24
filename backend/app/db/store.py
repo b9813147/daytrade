@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
     trade_date TEXT, code TEXT, reason TEXT, PRIMARY KEY (trade_date, code)
 );
 CREATE TABLE IF NOT EXISTS bars_1m (
-    code TEXT, start TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER,
+    code TEXT, start TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER, amount REAL,
     PRIMARY KEY (code, start)
 );
 CREATE TABLE IF NOT EXISTS signals (
@@ -86,6 +86,9 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(bars_1m)")}
+        if "amount" not in columns:
+            self._conn.execute("ALTER TABLE bars_1m ADD COLUMN amount REAL")
 
     # ---- 共用 ----
     def _exec(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
@@ -125,8 +128,8 @@ class Store:
 
     def insert_bar(self, bar) -> None:
         self._exec(
-            "INSERT OR REPLACE INTO bars_1m VALUES (?,?,?,?,?,?,?)",
-            (bar.code, bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume),
+            "INSERT OR REPLACE INTO bars_1m (code,start,open,high,low,close,volume,amount) VALUES (?,?,?,?,?,?,?,?)",
+            (bar.code, bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount),
         )
 
     def bars(self, code: str, day: date) -> List[Dict[str, Any]]:
