@@ -22,6 +22,10 @@ class BrokerRejected(BrokerError):
     """券商明確拒絕這筆委託（確定沒有送出）。"""
 
 
+class BrokerAuthorizationError(BrokerRejected):
+    """券商拒絕下單，原因是帳戶尚未完成必要的 API 簽署或權限設定。"""
+
+
 @dataclass
 class OrderRequest:
     local_id: str
