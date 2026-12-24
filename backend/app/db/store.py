@@ -200,6 +200,12 @@ class Store:
         rows = self._rows("SELECT * FROM orders WHERE trade_date=? ORDER BY created_at DESC", (day,))
         for r in rows:
             r["history"] = json.loads(r["history"] or "[]")
+            note = str(r.get("note") or "").casefold()
+            # 舊版把所有 place_order 例外記成 SENT；明確的簽署拒絕應呈現為 FAILED。
+            if r["status"] == "sent" and not r.get("broker_id") and "code: 406" in note \
+                    and "please sign " in note and " first" in note:
+                r["status"] = "failed"
+                r["note"] = "券商拒絕委託：API 下單文件尚未簽署。"
         return rows
 
     def fills(self, day: date) -> List[Dict[str, Any]]:
