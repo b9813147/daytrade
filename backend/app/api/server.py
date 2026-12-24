@@ -132,7 +132,8 @@ def create_app(trader: Trader, auth: Auth, cors_origins=()) -> FastAPI:
             "risk": dict(trader.risk.cfg.__dict__), "trading": dict(s.trading.__dict__),
             "schedule": dict(s.schedule.__dict__), "costs": dict(s.costs.__dict__),
             "notify": dict(s.notify.__dict__), "mode": "simulation" if trader.broker.is_simulation else "live",
-            "orders_enabled": trader.exec.orders_enabled, "totp_enabled": bool(auth.totp_secret),
+            "broker": trader.broker.name, "orders_enabled": trader.exec.orders_enabled,
+            "totp_enabled": bool(auth.totp_secret),
             "intraday": intraday(), "history": trader.store.settings_history(30),
         }
 

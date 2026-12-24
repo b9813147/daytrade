@@ -60,11 +60,13 @@ class ShioajiBroker(Broker):
 
     def __init__(self, secrets: Secrets, multipliers: Optional[Dict[str, int]] = None,
                  underlyings: Optional[Dict[str, str]] = None,
-                 query_limit=(20, 5.0), order_limit=(10, 1.0), timeout_ms: int = 5000):
+                 query_limit=(20, 5.0), order_limit=(10, 1.0), timeout_ms: int = 5000,
+                 subscribe_trade: bool = True):
         super().__init__()
         self.secrets = secrets
         self.multipliers = dict(multipliers or {})
         self.timeout_ms = timeout_ms
+        self.subscribe_trade = subscribe_trade
         self._query_rl = RateLimiter(*query_limit)
         self._order_rl = RateLimiter(*order_limit)
         self._clock = SystemClock()
@@ -82,6 +84,10 @@ class ShioajiBroker(Broker):
     def account(self):
         return self.api.stock_account
 
+    def _require_trade_api(self) -> None:
+        if not self.subscribe_trade:
+            raise BrokerRejected("此 Shioaji 連線僅供行情使用，委託與帳戶 API 已停用")
+
     # ---- 連線 ----
     def connect(self) -> None:
         import shioaji as sj
@@ -89,18 +95,20 @@ class ShioajiBroker(Broker):
         if not self.secrets.api_key or not self.secrets.secret_key:
             raise BrokerError("沒有設定 SHIOAJI_API_KEY / SHIOAJI_SECRET_KEY")
         api = sj.Shioaji(simulation=self.secrets.simulation)
-        api.login(api_key=self.secrets.api_key, secret_key=self.secrets.secret_key, subscribe_trade=True)
-        if self.secrets.ca_path and self.secrets.ca_password:
+        api.login(api_key=self.secrets.api_key, secret_key=self.secrets.secret_key,
+                  subscribe_trade=self.subscribe_trade)
+        if self.subscribe_trade and self.secrets.ca_path and self.secrets.ca_password:
             api.activate_ca(ca_path=self.secrets.ca_path, ca_passwd=self.secrets.ca_password,
                             person_id=self.secrets.person_id or None)
-        elif not self.secrets.simulation:
+        elif self.subscribe_trade and not self.secrets.simulation:
             raise BrokerError("正式環境下單需要電子憑證：請設定 SHIOAJI_CA_PATH 與 SHIOAJI_CA_PASSWORD")
-        if getattr(api, "stock_account", None) is None:
+        if self.subscribe_trade and getattr(api, "stock_account", None) is None:
             raise BrokerError("這組帳號沒有證券帳戶，或證券 API 尚未簽署")
         self.api = api
         api.set_on_tick_stk_v1_callback(self._on_tick)
         api.set_on_bidask_stk_v1_callback(self._on_bidask)
-        api.set_order_callback(self._on_order)
+        if self.subscribe_trade:
+            api.set_order_callback(self._on_order)
         try:
             api.set_session_down_callback(self._on_session_down)
         except Exception:  # noqa: BLE001 -- 舊版沒有這個回呼
@@ -273,6 +281,7 @@ class ShioajiBroker(Broker):
 
     # ---- 委託 ----
     def place_order(self, req: OrderRequest) -> str:
+        self._require_trade_api()
         sj = self._sj
         contract = self._resolve(req.code)
         market = req.price_type in (PriceType.MKT, PriceType.MKP)
@@ -311,6 +320,7 @@ class ShioajiBroker(Broker):
         return t
 
     def cancel_order(self, broker_id: str) -> None:
+        self._require_trade_api()
         trade = self._trade(broker_id)
         self._order_rl.acquire()
         try:
@@ -319,6 +329,7 @@ class ShioajiBroker(Broker):
             raise BrokerError(f"刪單失敗：{exc}") from exc
 
     def update_price(self, broker_id: str, price: float) -> None:
+        self._require_trade_api()
         trade = self._trade(broker_id)
         self._order_rl.acquire()
         try:
@@ -327,6 +338,7 @@ class ShioajiBroker(Broker):
             raise BrokerError(f"改價失敗：{exc}") from exc
 
     def query_order(self, broker_id: str) -> OrderSnapshot:
+        self._require_trade_api()
         trade = self._trade(broker_id)
         self._query_rl.acquire()
         try:
@@ -343,6 +355,7 @@ class ShioajiBroker(Broker):
     # ---- 帳務 ----
     def positions(self) -> List[BrokerPosition]:
         """帳上全部庫存（含以前買的股票），同一檔合併成淨部位。哪些是今天當沖的由 Trader 扣掉開盤前庫存判斷。"""
+        self._require_trade_api()
         sj = self._sj
         self._query_rl.acquire()
         try:
@@ -356,6 +369,7 @@ class ShioajiBroker(Broker):
 
     def margin(self) -> MarginInfo:
         """股票帳戶沒有保證金，改用券商的交易額度。查不到就回傳空值（風控會略過這項）。"""
+        self._require_trade_api()
         self._query_rl.acquire()
         try:
             t = self.api.trading_limits(self.account, timeout=self.timeout_ms)
