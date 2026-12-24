@@ -511,8 +511,11 @@ class Trader(BrokerListener):
             self.book.adopt_broker(positions, now, self.settings.trading.adopt_stop_pct)
             await self.notifier.warning(f"重啟：已依券商資料接管今天的當沖部位 {text}，並套用預設停損")
         self.ready = True
-        mode = "模擬環境" if self.broker.is_simulation else "正式環境"
-        orders = "自動下單" if self.exec.orders_enabled else "只發訊號、不下單"
+        if self.broker.name == "local-sim":
+            mode, orders = "模擬行情", "本機模擬撮合，不送 Shioaji 委託"
+        else:
+            mode = "模擬環境" if self.broker.is_simulation else "正式環境"
+            orders = "自動下單" if self.exec.orders_enabled else "只發訊號、不下單"
         await self.notifier.info(f"啟動檢查完成（{mode}，{orders}）：股票 {len(self.specs)} 檔，"
                                  f"可用交易額度 {self.margin.available:,.0f} 元")
 
@@ -825,7 +828,10 @@ class Trader(BrokerListener):
         }
         self.store.upsert_daily_pnl(summary)
         try:
-            self.store.backup(self.settings.data_path / "backups", self.trade_date.isoformat())
+            backup_dir = self.settings.data_path / "backups"
+            if self.broker.name == "local-sim":
+                backup_dir = backup_dir / "local-simulation"
+            self.store.backup(backup_dir, self.trade_date.isoformat())
         except Exception:  # noqa: BLE001
             log.exception("備份資料庫失敗")
         self.feed.close()
