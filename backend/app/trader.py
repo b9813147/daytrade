@@ -301,15 +301,17 @@ class Trader(BrokerListener):
         self.engine.signal_result(sig, decision.ok)
         self.bus.publish("signal", sig.to_dict(),
                          message=f"訊號 {sig.code} {sig.side.label} {sig.price}：{decision.reason}")
+        text = (f"新訊號：{sig.code} {sig.side.label}單 @ {sig.price}（停損 {sig.stop}／停利 {sig.target}）\n"
+                f"{sig.reason}\n"
+                f"風控：{'通過' if decision.ok else '擋下，未送委託：' + decision.reason}")
         if not decision.ok:
+            await self.notifier.info(text)
             return
-        text = (f"{sig.code} {sig.side.label}單訊號 @ {sig.price}（停損 {sig.stop}／停利 {sig.target}）"
-                f"：{sig.reason}")
         if self.exec.orders_enabled:
             await self.exec.enter(sig, decision.qty)
             await self.notifier.info(text)
         else:
-            await self.notifier.info("[只發訊號，未下單] " + text)
+            await self.notifier.info(text + "\n自動下單：關閉，只發訊號")
 
     async def _on_trade_closed(self, t: ClosedTrade, purpose: Purpose) -> None:
         now = self.clock.now()
