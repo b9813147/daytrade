@@ -157,10 +157,12 @@ class ExecutionService:
         try:
             broker_id = await self.call(self.broker.place_order, req)
         except BrokerAuthorizationError as exc:
-            self._transition(order, OrderStatus.FAILED, f"券商拒絕：{exc}")
-            self._persist(order)
-            self.risk.block("broker_authorization", str(exc))
-            await self.notifier.urgent("券商拒絕委託：API 下單文件尚未完成簽署；系統已暫停新進場。")
+            await self._reject(
+                order,
+                str(exc),
+                block_key="broker_authorization",
+                message="券商拒絕委託：API 下單文件尚未完成簽署；系統已暫停新進場。",
+            )
             return order
         except BrokerRejected as exc:
             await self._reject(order, str(exc))
