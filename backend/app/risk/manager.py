@@ -110,6 +110,12 @@ class RiskManager:
         if first:
             self._event("halt", reason, "停止交易")
 
+    def resume_after_safe_rearm(self, reason: str) -> None:
+        """解除停止狀態，但保留今天累積的風控計數與封鎖。"""
+        self.state, self.state_reason = SystemState.NORMAL, reason
+        self.halted_date = None
+        self._event("rearm", reason, "恢復交易")
+
     @property
     def effective_state(self) -> SystemState:
         if self.state is SystemState.NORMAL and self.blocks:

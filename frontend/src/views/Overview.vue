@@ -1,6 +1,5 @@
 <template>
-  <ParticleField :pnl="pnl.total" :energy="energy" />
-  <div class="page over">
+  <div class="page">
     <section class="hero">
       <div class="muted small">今日損益　元</div>
       <div class="big num" :class="pnlClass(pnl.total)">{{ money(pnl.total) }}</div>
@@ -47,7 +46,6 @@
 
 <script setup>
 import { computed } from 'vue'
-import ParticleField from '../components/ParticleField.vue'
 import { hhmm, money, pnlClass, state } from '../store.js'
 
 const s = computed(() => state.status)
@@ -62,14 +60,12 @@ const funnelRows = computed(() => [
 const near = computed(() => f.value.near_codes || [])
 const positions = computed(() => s.value?.positions || [])
 const events = computed(() => state.events.slice(0, 8))
-const energy = computed(() => Math.min(1, ((f.value.signals || 0) + 2 * (f.value.positions || 0)) / 12 + 0.2))
 const blocks = computed(() => Object.values(s.value?.risk?.blocks || {}))
 const stateText = computed(() => ({ normal: '正常', exit_only: '只出不進', flatten: '平倉中', halted: '已停止' })[s.value?.risk?.state] || '—')
 const stateBadge = computed(() => ({ normal: 'ok', exit_only: 'warn', flatten: 'warn', halted: 'bad' })[s.value?.risk?.state] || '')
 </script>
 
 <style scoped>
-.over { position: relative; z-index: 1; }
 .hero { padding: 10px 0 18px; }
 .big { font-size: 46px; font-weight: 300; letter-spacing: .5px; margin: 4px 0; color: var(--text); }
 .state { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }

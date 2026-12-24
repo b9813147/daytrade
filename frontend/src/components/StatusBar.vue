@@ -19,14 +19,31 @@ onBeforeUnmount(() => clearInterval(timer))
 
 const s = computed(() => state.status)
 const age = computed(() => (state.lastUpdate ? (now.value - state.lastUpdate) / 1000 : null))
-const healthy = computed(() => state.wsConnected && s.value?.connected && age.value !== null && age.value < 10)
-const dotClass = computed(() => (healthy.value ? 'ok' : state.wsConnected ? 'warn' : 'bad'))
+const quoteExpected = computed(() => ['trading', 'exit_only', 'flatten_1', 'flatten_2', 'flatten_3']
+  .includes(s.value?.phase))
+const quoteAge = computed(() => s.value?.quote_age_s)
+const quoteStale = computed(() => quoteExpected.value && (s.value?.risk?.blocks?.stale
+  || (quoteAge.value != null && quoteAge.value > (s.value?.quote_stale_after_s ?? 10))))
+const healthy = computed(() => state.wsConnected && s.value?.connected && age.value !== null && age.value < 10
+  && (!quoteExpected.value || (!!s.value?.subscribed && quoteAge.value != null && !quoteStale.value)))
+const dotClass = computed(() => (!state.wsConnected || (s.value && !s.value.connected)
+  ? 'bad' : healthy.value ? 'ok' : 'warn'))
 const connText = computed(() => {
   if (!state.wsConnected) return '與系統斷線'
   if (!s.value?.connected) return '券商未連線'
+  if (quoteExpected.value) {
+    if (!s.value.ready) return '啟動檢查中'
+    if (!s.value.subscribed) return '尚未訂閱行情'
+    if (quoteStale.value) return '行情中斷'
+    if (quoteAge.value == null) return '等待第一筆行情'
+    return `監控中 ${s.value.funnel?.monitored ?? 0} 檔`
+  }
   return '永豐連線中'
 })
-const ageText = computed(() => (age.value === null ? '' : `${age.value.toFixed(1)} 秒前更新`))
+const ageText = computed(() => {
+  if (quoteExpected.value) return quoteAge.value == null ? '' : `行情 ${quoteAge.value.toFixed(1)} 秒前`
+  return age.value === null ? '' : `${age.value.toFixed(1)} 秒前更新`
+})
 const clock = computed(() => new Date(now.value).toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' }))
 </script>
 
