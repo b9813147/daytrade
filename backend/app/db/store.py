@@ -208,6 +208,25 @@ class Store:
                 r["note"] = "券商拒絕委託：API 下單文件尚未簽署。"
         return rows
 
+    def cancel_open_orders_on_restart(self, day: date, now: datetime) -> int:
+        """本機模擬器重啟後沒有掛單記憶，將資料庫裡尚未結束的委託標成已取消。"""
+        open_statuses = {"pending", "sent", "working", "partial"}
+        changed = 0
+        for order in self.orders(day):
+            if order["status"] not in open_statuses:
+                continue
+            previous = order["status"]
+            order["status"] = "cancelled"
+            order["updated_at"] = now.isoformat(timespec="seconds")
+            order["note"] = "程式重啟，本機未成交委託已取消"
+            order["history"].append({
+                "ts": order["updated_at"], "from": previous, "to": "cancelled",
+                "note": order["note"],
+            })
+            self.upsert_order(order)
+            changed += 1
+        return changed
+
     def fills(self, day: date) -> List[Dict[str, Any]]:
         return self._rows("SELECT * FROM fills WHERE trade_date=? ORDER BY ts DESC", (day,))
 

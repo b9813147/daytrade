@@ -4,6 +4,7 @@
     <span>{{ connText }}</span>
     <span class="muted small num">{{ ageText }}</span>
     <span v-if="s" class="badge" :class="s.mode === 'live' ? 'live' : 'sim'">{{ s.mode === 'live' ? '正式' : '模擬' }}</span>
+    <span v-if="s?.broker === 'local-sim'" class="badge sim">不送 Shioaji</span>
     <span v-if="s && !s.orders_enabled" class="badge warn">只發訊號</span>
     <span class="clock num">{{ clock }}</span>
   </header>

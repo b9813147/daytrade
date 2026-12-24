@@ -79,6 +79,12 @@ class SimBroker(Broker):
         if not tick.simtrade:
             self._match_resting(tick.code, tick.price)
 
+    def feed_quote(self, quote: Quote, emit: bool = True) -> None:
+        self.quotes[quote.code] = quote
+        if emit:
+            self.listener.on_quote(quote)
+        self._match_resting(quote.code, None)
+
     def disconnect(self, reason: str = "模擬斷線") -> None:
         self.listener.on_disconnect(reason)
 
@@ -130,7 +136,7 @@ class SimBroker(Broker):
         return OrderSnapshot(o.status, o.filled, avg)
 
     # ---- 撮合 ----
-    def _match_resting(self, code: str, trade_price: float) -> None:
+    def _match_resting(self, code: str, trade_price: Optional[float]) -> None:
         for bid, o in list(self.orders.items()):
             if o.req.code != code or o.status.is_terminal:
                 continue
@@ -192,6 +198,15 @@ class SimBroker(Broker):
         """模擬你用手機 App 手動下的單：券商有成交，但不是本系統送的。"""
         self._apply_position(code, action, qty, price)
         self.listener.on_fill(FillEvent(f"EXT{next(self._ids):06d}", code, action, qty, price, self.clock.now()))
+
+    def restore_fill(self, code: str, action: Action, qty: int, price: float) -> None:
+        """從本機持久化成交還原帳務，不發送事件也不執行新的撮合。"""
+        if code not in self.specs:
+            self.specs[code] = ContractSpec(code)
+        self._apply_position(code, action, qty, price)
+
+    def restore_next_order_id(self, next_id: int) -> None:
+        self._ids = itertools.count(max(1, next_id))
 
     # ---- 帳務 ----
     def positions(self) -> List[BrokerPosition]:

@@ -1,7 +1,7 @@
 """命令列入口：cd daytrade/backend 後執行 python -m app <指令>。
 
   check         登入券商，檢查股票、庫存、交易額度、憑證、流量、休市日
-  run           實盤（依 SHIOAJI_SIMULATION 決定模擬或正式環境）＋ API 與前端
+  run           Shioaji 模擬行情＋本機模擬委託＋ API 與前端（不送 Shioaji 委託）
   replay        用 tick 檔（或 --demo 假資料）重播一整天，--serve 可在結束後開前端看結果
   demo-ticks    產生一天的假 tick 檔
   backtest      用 1 分 K CSV 回測
@@ -15,7 +15,9 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -47,11 +49,12 @@ def _calendar():
     return TradingCalendar.from_csv(ROOT / "config" / "holidays.csv")
 
 
-def _shioaji_broker(settings: Settings, secrets: Secrets):
+def _shioaji_broker(settings: Settings, secrets: Secrets, subscribe_trade: bool = True):
     from .broker.shioaji_broker import ShioajiBroker
     return ShioajiBroker(
         secrets,
         multipliers={w.code: w.multiplier for w in settings.watchlist if w.multiplier},
+        subscribe_trade=subscribe_trade,
     )
 
 
@@ -61,6 +64,30 @@ def _sender(secrets: Secrets):
         return telegram_sender(secrets.telegram_bot_token, secrets.telegram_chat_id)
     log.warning("沒有設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，通知只會出現在 App 與日誌")
     return None
+
+
+def _local_simulation_store(settings: Settings, clock, Store):
+    """使用獨立資料庫，避免舊券商委託、庫存基準或風控鎖混入本機模擬。"""
+    local_path = settings.data_path / "local-simulation.db"
+    store = Store(local_path)
+    marker = "system.local_simulation_initialized"
+    if store.get_setting(marker):
+        return store
+
+    source_path = settings.data_path / "trader.db"
+    if source_path.is_file():
+        uri = source_path.resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True) as source:
+            has_settings = source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+            ).fetchone()
+            if has_settings:
+                for key, raw_value in source.execute("SELECT key, value FROM settings"):
+                    if key == "watchlist" or key.startswith(("risk.", "strategy.")):
+                        store.set_setting(key, json.loads(raw_value), clock.now(), record=False)
+    store.set_setting(marker, True, clock.now(), record=False)
+    log.info("本機模擬使用獨立資料庫：%s", local_path)
+    return store
 
 
 class SingleInstance:
@@ -119,15 +146,26 @@ async def _serve(trader, settings: Settings, secrets: Secrets, run_trader: bool)
 
 def cmd_run(args, settings: Settings, secrets: Secrets) -> None:
     from .core.clock import SystemClock
+    from .core.models import ContractSpec
     from .db.store import Store
+    from .broker.local_simulation import LocalSimulationBroker
     from .trader import Trader
 
-    broker = _shioaji_broker(settings, secrets)
-    if not secrets.simulation and not settings.trading.live_orders_enabled:
-        log.warning("正式環境、但 live_orders_enabled=false：只會發訊號，不會下單")
+    clock = SystemClock()
+    market_secrets = replace(secrets, simulation=True)
+    market_data = _shioaji_broker(settings, market_secrets, subscribe_trade=False)
+    specs = {w.code: ContractSpec(w.code, multiplier=w.multiplier or 1000)
+             for w in settings.watchlist if w.enabled}
+    broker = LocalSimulationBroker(market_data, clock, capital=settings.trading.capital_twd, specs=specs)
+    log.warning("本機模擬委託已啟用：Shioaji 僅提供模擬行情；下單、刪單、改價與查單都在本機處理")
     with SingleInstance(settings.data_path / "trader.lock"):
-        store = Store(settings.data_path / "trader.db")
-        trader = Trader(settings, broker, SystemClock(), store, _calendar(), _sender(secrets))
+        store = _local_simulation_store(settings, clock, Store)
+        today = clock.now().date()
+        broker.restore_history(store.fills(today), store.orders(today))
+        cancelled = store.cancel_open_orders_on_restart(today, clock.now())
+        if cancelled:
+            log.warning("重啟時已將 %d 筆未結束的本機模擬委託標記為取消", cancelled)
+        trader = Trader(settings, broker, clock, store, _calendar(), _sender(secrets))
 
         async def main():
             trader.attach_loop()
