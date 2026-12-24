@@ -56,7 +56,7 @@ class Secrets:
 @dataclass
 class TradingConfig:
     capital_twd: float = 1_000_000          # 投入資金，用來算單日虧損上限
-    live_orders_enabled: bool = False       # 正式環境自動下單；false 時正式環境只發訊號不下單
+    live_orders_enabled: bool = False       # 相容舊設定；一般 run 固定本機模擬，不會送出 Shioaji 委託
     allow_short: bool = True                # 允許先賣後買（現股當沖做空）；帳戶要有當沖資格，且該股可先賣
     entry_timeout_s: float = 20.0           # 進場限價單多久沒成交就刪單（不追價）
     exit_reprice_s: float = 5.0             # 停損出場單多久沒成交就往對手價再靠一檔

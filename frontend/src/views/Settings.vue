@@ -3,7 +3,7 @@
     <h2>系統</h2>
     <div v-if="cfg" class="card small">
       <div class="row"><span class="muted">環境</span><span>{{ cfg.mode === 'live' ? '正式環境' : '模擬環境' }}</span></div>
-      <div class="row"><span class="muted">自動下單</span><span>{{ cfg.orders_enabled ? '開啟' : '關閉（只發訊號）' }}</span></div>
+      <div class="row"><span class="muted">委託模式</span><span>{{ cfg.broker === 'local-sim' ? '本機模擬（不送 Shioaji）' : cfg.orders_enabled ? '自動下單' : '只發訊號' }}</span></div>
       <div class="row"><span class="muted">二次驗證</span><span>{{ cfg.totp_enabled ? '已設定' : '未設定（無法修改風控）' }}</span></div>
       <div class="row"><span class="muted">風控狀態</span><span>{{ stateText[risk?.state] || '—' }}</span></div>
       <div v-for="(reason, key) in risk?.blocks || {}" :key="key" class="row">
