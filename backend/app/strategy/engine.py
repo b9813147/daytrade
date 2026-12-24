@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Dict, List, Optional, Tuple, Type
 
 from ..config import StrategyConfig
@@ -65,6 +66,25 @@ class StrategyEngine:
         s = self.get(signal.strategy)
         if s is not None:
             s.on_signal_result(signal, accepted)
+
+    def history_warmup_due(self, now: datetime) -> bool:
+        return any(s.history_warmup_due(now) for s in self.strategies)
+
+    def history_window(self, day: date):
+        return next((window for s in self.strategies if (window := s.history_window(day)) is not None), None)
+
+    def missing_history_codes(self, codes: List[str]) -> List[str]:
+        return [code for code in codes if any(s.history_missing(code) for s in self.strategies)]
+
+    def restore_history(self, bars_by_code: Dict[str, List[Bar]],
+                        accepted_entries_by_strategy: Dict[str, Dict[str, int]],
+                        history_ready_codes: Optional[set] = None) -> None:
+        for strategy in self.strategies:
+            strategy.restore_history(bars_by_code, accepted_entries_by_strategy.get(strategy.name, {}),
+                                     history_ready_codes)
+
+    def restore_signals(self, signals: List[Signal]) -> None:
+        self.signals_today = list(signals)
 
     def funnel(self, codes: List[str], prices: Dict[str, Optional[float]], ctx: StrategyContext,
                positions: int) -> Dict:

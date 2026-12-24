@@ -105,11 +105,12 @@ class Bar:
     low: float
     close: float
     volume: int
+    amount: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "code": self.code, "start": self.start.isoformat(), "open": self.open, "high": self.high,
-            "low": self.low, "close": self.close, "volume": self.volume,
+            "low": self.low, "close": self.close, "volume": self.volume, "amount": self.amount,
         }
 
 

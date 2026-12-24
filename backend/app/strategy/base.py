@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from ..core.models import Bar, ContractSpec, Signal
@@ -59,6 +59,19 @@ class Strategy:
     def state(self, code: str) -> Dict[str, Any]:
         """給前端顯示的內部狀態，例如開盤區間。"""
         return {}
+
+    def history_warmup_due(self, now: datetime) -> bool:
+        return False
+
+    def history_window(self, day: date):
+        return None
+
+    def history_missing(self, code: str) -> bool:
+        return False
+
+    def restore_history(self, bars_by_code: Dict[str, List[Bar]], accepted_entries_by_code: Dict[str, int],
+                        history_ready_codes: Optional[set] = None) -> None:
+        """從已完成的歷史 K 棒恢復策略狀態，不產生回溯訊號。"""
 
     def describe(self) -> Dict[str, Any]:
         return {"name": self.name, "label": self.label, "enabled": self.enabled, "params": dict(self.params)}
