@@ -30,6 +30,7 @@ class _CodeState:
         self.or_high: Optional[float] = None
         self.or_low: Optional[float] = None
         self.or_done = False
+        self.history_ready = False
         self.entries = 0
         self.vols: Deque[int] = deque(maxlen=lookback)
 
@@ -75,11 +76,13 @@ class OrbVwapStrategy(Strategy):
         if bar.start < or_start:
             return None
         if bar.start < or_end:
+            if bar.start == or_start:
+                st.history_ready = True
             st.or_high = bar.high if st.or_high is None else max(st.or_high, bar.high)
             st.or_low = bar.low if st.or_low is None else min(st.or_low, bar.low)
             st.vols.append(bar.volume)
             return None
-        if st.or_high is None:
+        if st.or_high is None or not st.history_ready:
             return None
         st.or_done = True
         avg_vol = (sum(st.vols) / len(st.vols)) if st.vols else 0.0
@@ -134,7 +137,8 @@ class OrbVwapStrategy(Strategy):
 
     def progress(self, code: str, price: Optional[float], ctx: StrategyContext) -> float:
         st = self._states.get(code)
-        if st is None or not st.or_done or price is None or st.entries >= int(self.params["max_entries_per_code"]):
+        if st is None or not st.or_done or not st.history_ready or price is None \
+                or st.entries >= int(self.params["max_entries_per_code"]):
             return 0.0
         width = st.or_high - st.or_low
         if width <= 0:
@@ -159,4 +163,37 @@ class OrbVwapStrategy(Strategy):
         st = self._states.get(code)
         if st is None:
             return {}
-        return {"or_high": st.or_high, "or_low": st.or_low, "or_done": st.or_done, "entries": st.entries}
+        return {"or_high": st.or_high, "or_low": st.or_low, "or_done": st.or_done,
+                "history_ready": st.history_ready, "entries": st.entries}
+
+    def history_warmup_due(self, now: datetime) -> bool:
+        return now >= self._or_window(now.date())[1]
+
+    def history_window(self, day):
+        return self._or_window(day)
+
+    def history_missing(self, code: str) -> bool:
+        st = self._states.get(code)
+        return st is None or st.or_high is None or not st.history_ready
+
+    def restore_history(self, bars_by_code, accepted_entries_by_code, history_ready_codes=None) -> None:
+        """恢復開盤區間、量能回看窗與進場次數；只更新狀態，不回放訊號。"""
+        for code, bars in bars_by_code.items():
+            st = _CodeState(int(self.params["vol_lookback"]))
+            self._states[code] = st
+            st.entries = int(accepted_entries_by_code.get(code, 0))
+            if not bars:
+                st.history_ready = history_ready_codes is not None and code in history_ready_codes
+                continue
+            or_start, or_end = self._or_window(bars[0].start.date())
+            for bar in sorted(bars, key=lambda b: b.start):
+                if bar.start < or_start:
+                    continue
+                if bar.start < or_end:
+                    st.or_high = bar.high if st.or_high is None else max(st.or_high, bar.high)
+                    st.or_low = bar.low if st.or_low is None else min(st.or_low, bar.low)
+                    st.vols.append(bar.volume)
+                elif st.or_high is not None:
+                    st.or_done = True
+                    st.vols.append(bar.volume)
+            st.history_ready = history_ready_codes is not None and code in history_ready_codes
