@@ -384,6 +384,15 @@ class Trader(BrokerListener):
         self.book.reset_day()
         saved = self.store.get_setting("halted_date")
         self.risk.reset_day(day, date.fromisoformat(saved) if saved else None)
+        # 券商明確拒單後暫停進場；同一天重啟不能忘記這個安全鎖。
+        persisted_rejections: Dict[str, Dict[str, Any]] = {}
+        for event in self.store.risk_events(day):  # 由新到舊，只取每種拒單原因的最後狀態
+            key = event["rule"]
+            if key in ("broker_authorization", "broker_rejected") and key not in persisted_rejections:
+                persisted_rejections[key] = event
+        for key, event in persisted_rejections.items():
+            if event["action"] == "只出不進":
+                self.risk.blocks[key] = event["value"]
         clear = getattr(self.broker, "clear_cache", None)
         if callable(clear):
             clear()
