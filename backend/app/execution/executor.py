@@ -63,6 +63,7 @@ class ExecutionService:
         self.by_broker: Dict[str, str] = {}
         self._orphans: Dict[str, List[Tuple[datetime, object]]] = {}
         self._replace: Dict[str, Purpose] = {}         # 刪單成功後要改送市價的委託
+        self._failed_exit_positions: set[Tuple[str, datetime]] = set()
         self.orders_enabled = True
         self.on_closed: Optional[Callable[[ClosedTrade, Purpose], Awaitable[None]]] = None
 
@@ -85,6 +86,24 @@ class ExecutionService:
     def working_exit(self, code: str) -> Optional[Order]:
         w = self.working(code, entry=False)
         return w[0] if w else None
+
+    def _remember_failed_exit(self, order: Order) -> None:
+        if not order.purpose.is_exit:
+            return
+        pos = self.book.get(order.code)
+        if pos is not None:
+            self._failed_exit_positions.add((pos.code, pos.opened_at))
+
+    async def _reject(self, order: Order, reason: str, block_key: str = "broker_rejected",
+                      message: Optional[str] = None) -> None:
+        self._transition(order, OrderStatus.FAILED, f"券商拒絕：{reason}")
+        self._persist(order)
+        self._remember_failed_exit(order)
+        first = block_key not in self.risk.blocks
+        self.risk.block(block_key, f"{order.code} {order.purpose.label}委託被拒：{reason}")
+        text = message or (f"{order.code} {order.purpose.label}委託被拒：{reason}；"
+                           "系統已暫停新進場，不自動重送")
+        await (self.notifier.urgent if first else self.notifier.warning)(text)
 
     def today_orders(self) -> List[Dict]:
         return [o.to_dict() for o in sorted(self.orders.values(), key=lambda o: o.created_at, reverse=True)]
@@ -144,9 +163,7 @@ class ExecutionService:
             await self.notifier.urgent("券商拒絕委託：API 下單文件尚未完成簽署；系統已暫停新進場。")
             return order
         except BrokerRejected as exc:
-            self._transition(order, OrderStatus.FAILED, f"券商拒絕：{exc}")
-            self._persist(order)
-            await self.notifier.warning(f"{order.code} {order.purpose.label}委託被拒：{exc}（不自動重送）")
+            await self._reject(order, str(exc))
             return order
         except BrokerError as exc:
             order.note = f"送出結果不明：{exc}；不重送，等待回報或查詢"
@@ -171,6 +188,11 @@ class ExecutionService:
 
     async def exit_position(self, pos: Position, purpose: Purpose, reason: str, extra_ticks: int = 0,
                             market: bool = False) -> Optional[Order]:
+        failed_key = (pos.code, pos.opened_at)
+        if purpose in (Purpose.MANUAL, Purpose.EMERGENCY):
+            self._failed_exit_positions.discard(failed_key)  # 使用者明確要求時才重試
+        elif failed_key in self._failed_exit_positions:
+            return None
         if not self.orders_enabled:
             await self.notifier.urgent(f"{pos.code} 需要出場（{reason}），但自動下單未開啟，請手動平倉")
             return None
@@ -270,9 +292,8 @@ class ExecutionService:
                 if pos is not None:
                     await self.exit_position(pos, purpose, "改送市價出場", market=True)
         elif upd.status is OrderStatus.FAILED and order.status.is_open:
-            self._transition(order, OrderStatus.FAILED, upd.message or "委託失敗")
-            level = self.notifier.urgent if order.purpose.is_exit else self.notifier.warning
-            await level(f"{order.code} {order.purpose.label}委託失敗：{upd.message}")
+            await self._reject(order, upd.message or "委託失敗")
+            return
         self._persist(order)
 
     async def on_fill(self, fill: FillEvent) -> None:
