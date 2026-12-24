@@ -15,7 +15,8 @@ from ..config import Secrets
 from ..core.clock import SystemClock
 from ..core.models import (Action, Bar, BrokerPosition, ContractSpec, MarginInfo, OrderStatus, PriceType, Quote,
                            Side, Tick)
-from .base import Broker, BrokerError, BrokerRejected, FillEvent, OrderRequest, OrderSnapshot, OrderUpdate
+from .base import (Broker, BrokerAuthorizationError, BrokerError, BrokerRejected, FillEvent, OrderRequest,
+                   OrderSnapshot, OrderUpdate)
 from .ratelimit import RateLimiter
 
 log = logging.getLogger(__name__)
@@ -290,6 +291,9 @@ class ShioajiBroker(Broker):
         try:
             trade = self.api.place_order(contract, order, timeout=self.timeout_ms)
         except Exception as exc:  # noqa: BLE001 -- 逾時或網路錯誤：不確定有沒有送出
+            message = str(exc).casefold()
+            if "code: 406" in message and "please sign " in message and " first" in message:
+                raise BrokerAuthorizationError("永豐 API 要求先完成下單文件簽署") from exc
             raise BrokerError(f"送單失敗：{exc}") from exc
         broker_id = str(_get(trade.order, "id", "") or "")
         status = _name(_get(trade.status, "status"))

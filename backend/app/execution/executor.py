@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from ..broker.base import Broker, BrokerError, BrokerRejected, FillEvent, OrderRequest, OrderUpdate
+from ..broker.base import (Broker, BrokerAuthorizationError, BrokerError, BrokerRejected, FillEvent,
+                           OrderRequest, OrderUpdate)
 from ..config import CostConfig, RiskConfig, TradingConfig
 from ..core.clock import Clock
 from ..core.events import EventBus
@@ -136,6 +137,12 @@ class ExecutionService:
                            daytrade_short=order.purpose is Purpose.ENTRY and order.action is Action.SELL)
         try:
             broker_id = await self.call(self.broker.place_order, req)
+        except BrokerAuthorizationError as exc:
+            self._transition(order, OrderStatus.FAILED, f"券商拒絕：{exc}")
+            self._persist(order)
+            self.risk.block("broker_authorization", str(exc))
+            await self.notifier.urgent("券商拒絕委託：API 下單文件尚未完成簽署；系統已暫停新進場。")
+            return order
         except BrokerRejected as exc:
             self._transition(order, OrderStatus.FAILED, f"券商拒絕：{exc}")
             self._persist(order)
