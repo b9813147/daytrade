@@ -177,6 +177,17 @@ def create_app(trader: Trader, auth: Auth, cors_origins=()) -> FastAPI:
         await trader.emergency_stop()
         return {"ok": True}
 
+    @app.post("/api/risk/rearm", dependencies=[guard])
+    async def rearm(body: Confirm, x_totp: Optional[str] = Header(None)):
+        if not body.confirm:
+            raise HTTPException(400, "請再確認一次")
+        auth.require_totp(x_totp)
+        try:
+            await trader.safe_rearm()
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, "risk": trader.risk.snapshot()}
+
     @app.post("/api/positions/{code}/close", dependencies=[guard])
     async def close(code: str, body: Confirm):
         if not body.confirm:

@@ -646,6 +646,38 @@ class Trader(BrokerListener):
         await self.force_flatten(Purpose.EMERGENCY, "緊急停止")
         await self.notifier.urgent("已按下緊急停止：全部平倉並停止策略，今天不會再開新倉")
 
+    def safe_rearm_status(self) -> Dict[str, Any]:
+        """只有模擬環境在空倉、無委託且未觸及虧損上限時才允許當日復歸。"""
+        now = self.clock.now()
+        if self.risk.state is not SystemState.HALTED:
+            return {"allowed": False, "reason": "系統目前沒有停止狀態"}
+        if not self.broker.is_simulation:
+            return {"allowed": False, "reason": "正式環境的停止狀態只能於下一個交易日解除"}
+        if self.trade_date != now.date() or self.risk.halted_date != now.date():
+            return {"allowed": False, "reason": "停止日期不是今天，請等下一個交易日自動恢復"}
+        if not self.calendar.is_trading_day(now.date()):
+            return {"allowed": False, "reason": "今天不是交易日，無法復歸"}
+        if self.book.open_positions():
+            return {"allowed": False, "reason": "仍有持倉，請先確認並平倉"}
+        if self.exec.working():
+            return {"allowed": False, "reason": "仍有未完成委託，請先確認委託狀態"}
+        total_pnl = self.book.realized_net + self.book.unrealized_total()
+        if total_pnl <= -self.risk.daily_loss_limit:
+            return {"allowed": False, "reason": "今日損失仍達風控上限，停止狀態不能解除"}
+        return {"allowed": True, "reason": "模擬環境、空倉且無未完成委託；今日風控計數會保留"}
+
+    async def safe_rearm(self) -> None:
+        status = self.safe_rearm_status()
+        if not status["allowed"]:
+            raise ValueError(status["reason"])
+        now = self.clock.now()
+        reason = "使用者安全復歸（模擬環境）"
+        self.risk.resume_after_safe_rearm(reason)
+        self._risk_flatten_at = None
+        self._risk_flatten_stage = 0
+        self._risk_purpose = Purpose.RISK
+        self.store.set_setting("halted_date", None, now)
+
     async def close_position(self, code: str) -> bool:
         pos = self.book.get(code)
         if pos is None:
@@ -692,15 +724,18 @@ class Trader(BrokerListener):
         prices = {c: self.feed.last_price(c) for c in self.codes}
         age = self.feed.seconds_since_tick(now)
         realized, unrealized = self.book.realized_net, self.book.unrealized_total()
+        risk = self.risk.snapshot()
+        risk["rearm"] = self.safe_rearm_status()
         return {
             "now": now.isoformat(timespec="seconds"),
             "trade_date": self.trade_date.isoformat() if self.trade_date else None,
             "mode": "simulation" if self.broker.is_simulation else "live",
             "broker": self.broker.name, "connected": self.connected,
+            "ready": self.ready, "subscribed": self.subscribed,
             "orders_enabled": self.exec.orders_enabled,
             "phase": self.phase.value if self.phase else None,
             "phase_label": self.phase.label if self.phase else "",
-            "risk": self.risk.snapshot(),
+            "risk": risk,
             "pnl": {"realized": round(realized), "unrealized": round(unrealized),
                     "total": round(realized + unrealized), "costs": round(self.book.total_costs)},
             "funnel": self.engine.funnel(self.codes, prices, self.ctx, len(self.book.open_positions())),
@@ -708,6 +743,7 @@ class Trader(BrokerListener):
             "working_orders": [o.to_dict() for o in self.exec.working()],
             "alerts": self.notifier.pending(),
             "quote_age_s": round(age, 1) if age is not None else None,
+            "quote_stale_after_s": self.settings.risk.stale_quote_seconds,
             "heartbeat": self.last_heartbeat.isoformat(timespec="seconds") if self.last_heartbeat else None,
             "margin": {"equity": self.margin.equity, "available": self.margin.available,
                        "usage_pct": round(self.margin.usage_pct, 1)},
