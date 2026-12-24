@@ -65,6 +65,19 @@ class MarketFeed:
         self.underlying_opened.clear()
         self.last_tick_at = None
 
+    def restore_history(self, code: str, bars: List[Bar]) -> None:
+        """以已完成 K 棒重建 VWAP 與圖表資料，保留尚未收完的當分鐘。"""
+        builder = self._builders.get(code)
+        partial = builder.current if builder else None
+        stats = SessionStats()
+        completed = sorted((b for b in bars if b.start.time() >= self.stats_start), key=lambda b: b.start)
+        for bar in completed:
+            stats.add_bar(bar)
+        if partial is not None and partial.start.time() >= self.stats_start:
+            stats.add_bar(partial)
+        self._stats[code] = stats
+        self._bars[code] = deque(completed, maxlen=self._keep)
+
     def on_tick(self, tick: Tick) -> List[Bar]:
         self._record(tick)
         if tick.simtrade:            # 試撮不算成交

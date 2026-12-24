@@ -26,12 +26,14 @@ class BarBuilder:
             done.append(cur)
             cur = None
         if cur is None:
-            self._current = Bar(self.code, m, tick.price, tick.price, tick.price, tick.price, tick.volume)
+            self._current = Bar(self.code, m, tick.price, tick.price, tick.price, tick.price, tick.volume,
+                                tick.price * tick.volume)
         else:
             cur.high = max(cur.high, tick.price)
             cur.low = min(cur.low, tick.price)
             cur.close = tick.price
             cur.volume += tick.volume
+            cur.amount = (cur.amount or 0.0) + tick.price * tick.volume
         return done
 
     def flush(self, now: datetime) -> Optional[Bar]:
@@ -66,6 +68,15 @@ class SessionStats:
         self.high = price if self.high is None else max(self.high, price)
         self.low = price if self.low is None else min(self.low, price)
         self.last = price
+
+    def add_bar(self, bar: Bar) -> None:
+        self.pv += bar.amount if bar.amount is not None else bar.close * bar.volume
+        self.volume += bar.volume
+        if self.open is None:
+            self.open = bar.open
+        self.high = bar.high if self.high is None else max(self.high, bar.high)
+        self.low = bar.low if self.low is None else min(self.low, bar.low)
+        self.last = bar.close
 
     @property
     def vwap(self) -> Optional[float]:

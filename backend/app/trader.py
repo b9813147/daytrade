@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from .broker.base import Broker, BrokerError, BrokerListener, FillEvent, OrderUpdate
@@ -105,6 +105,7 @@ class Trader(BrokerListener):
         self._last_reconnect: Optional[datetime] = None
         self._risk_purpose = Purpose.RISK
         self._last_preflight: Optional[datetime] = None
+        self._history_restore_attempted_date: Optional[date] = None
 
     # ================= 監控清單 =================
     # 網頁上編輯的清單存在資料庫（key = watchlist），有存過就以它為準，否則用 settings.yaml。
@@ -352,6 +353,8 @@ class Trader(BrokerListener):
             await self._preflight(self.phase)                     # 啟動檢查失敗時每分鐘重試
             if self.ready and not self.subscribed and PHASE_ORDER.index(self.phase) >= PHASE_ORDER.index(Phase.SUBSCRIBE):
                 await self._subscribe()
+        if self.ready:
+            await self._restore_intraday_history()
         if self.phase in (Phase.CLOSED, Phase.POST) or not self.ready:
             await self.notifier.tick()
             await self._flush_notes()
@@ -396,6 +399,7 @@ class Trader(BrokerListener):
         self._stale_alerted = False
         self._risk_flatten_at = None
         self._risk_flatten_stage = 0
+        self._history_restore_attempted_date = None
         # 重啟時把今天已實現的損益與進場次數接回來，單日虧損上限才不會被重啟洗掉
         today = self.store.trades(day=day)
         if today:
@@ -500,6 +504,109 @@ class Trader(BrokerListener):
         orders = "自動下單" if self.exec.orders_enabled else "只發訊號、不下單"
         await self.notifier.info(f"啟動檢查完成（{mode}，{orders}）：股票 {len(self.specs)} 檔，"
                                  f"可用交易額度 {self.margin.available:,.0f} 元")
+
+    async def _restore_intraday_history(self) -> None:
+        """盤中缺少開盤狀態時，少量回補一次歷史 K 棒並恢復策略與 VWAP。"""
+        now = self.clock.now()
+        day = now.date()
+        if self._history_restore_attempted_date == day or not self.engine.history_warmup_due(now):
+            return
+        missing = self.engine.missing_history_codes(self.codes)
+        if not missing:
+            self._history_restore_attempted_date = day
+            return
+        self._history_restore_attempted_date = day
+        window = self.engine.history_window(day)
+        if window is None:
+            return
+        opening_start, opening_end = window
+        session_start = datetime.combine(day, _t(self.settings.schedule.stock_open))
+        cutoff = now.replace(second=0, microsecond=0)
+        history_by_code: Dict[str, List[Bar]] = {}
+        history_ready_codes = set()
+        failed: List[str] = []
+        requested = 0
+
+        for code in missing:
+            rows = self.store.bars(code, day)
+            local = self._bars_from_rows(rows, session_start, cutoff)
+            opening = [b for b in local if opening_start <= b.start < opening_end]
+            local_complete = self._opening_history_complete(opening, opening_start, opening_end)
+            amount_missing = any(b.amount is None and b.volume > 0 for b in local)
+            cache_key = f"intraday_kbars:{day.isoformat()}:{code}"
+            cached = bool(self.store.get_setting(cache_key, False))
+            fetch = getattr(self.broker, "historical_bars", None)
+            if not cached and (not local_complete or amount_missing) and callable(fetch):
+                requested += 1
+                try:
+                    fetched = await self._call(fetch, code, day)
+                except Exception as exc:  # noqa: BLE001 -- 其他股票仍可恢復
+                    failed.append(code)
+                    log.warning("回補 %s 開盤 K 棒失敗：%s", code, exc)
+                else:
+                    usable = [b for b in fetched if b.start.date() == day and session_start <= b.start < cutoff]
+                    for bar in usable:
+                        self.store.insert_bar(bar)
+                    fetched_opening = [b for b in usable if opening_start <= b.start < opening_end]
+                    if self._opening_history_complete(fetched_opening, opening_start, opening_end):
+                        history_ready_codes.add(code)
+                    # 即使該股當日沒有成交資料，也記錄查詢結果，避免每次重啟重複查詢。
+                    self.store.set_setting(cache_key, True, now, record=False)
+            if local_complete or (cached and self._opening_history_complete(opening, opening_start, opening_end)):
+                history_ready_codes.add(code)
+            rows = self.store.bars(code, day)
+            bars = self._bars_from_rows(rows, session_start, cutoff)
+            history_by_code[code] = bars
+            self.feed.restore_history(code, bars)
+
+        signals = self.store.signals(day)
+        if not self.engine.signals_today and signals:
+            restored_signals = [
+                Signal(
+                    id=row["id"], ts=datetime.fromisoformat(row["ts"]), strategy=row["strategy"], code=row["code"],
+                    side=Side(row["side"]), price=float(row["price"]), stop=float(row["stop"]),
+                    target=float(row["target"]), reason=row["reason"], indicators=row.get("indicators") or {},
+                    risk_ok=bool(row["risk_ok"]) if row["risk_ok"] is not None else None,
+                    risk_reason=row.get("risk_reason", ""),
+                ) for row in signals
+            ]
+            self.engine.restore_signals(restored_signals)
+        accepted: Dict[str, Dict[str, int]] = {}
+        for row in signals:
+            if row["risk_ok"]:
+                by_code = accepted.setdefault(row["strategy"], {})
+                by_code[row["code"]] = by_code.get(row["code"], 0) + 1
+        self.engine.restore_history(history_by_code, accepted, history_ready_codes)
+
+        still_missing = self.engine.missing_history_codes(missing)
+        failed = [code for code in failed if code not in history_ready_codes]
+        restored = len(missing) - len(still_missing)
+        message = f"盤中歷史資料恢復：{restored}/{len(missing)} 檔已恢復開盤區間與 VWAP"
+        if still_missing or failed:
+            self.bus.publish("history", {"restored": restored, "requested": requested,
+                                         "missing": still_missing, "failed": failed},
+                             level="warning", message=message + "；部分股票缺少歷史 K 棒，這些股票不會觸發訊號")
+        else:
+            self.bus.publish("history", {"restored": restored, "requested": requested}, message=message)
+
+    @staticmethod
+    def _bars_from_rows(rows: List[Dict[str, Any]], start: datetime, cutoff: datetime) -> List[Bar]:
+        bars = []
+        for row in rows:
+            ts = datetime.fromisoformat(row["start"])
+            if not start <= ts < cutoff:
+                continue
+            bars.append(Bar(str(row["code"]), ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                            float(row["close"]), int(row["volume"]),
+                            float(row["amount"]) if row.get("amount") is not None else None))
+        return bars
+
+    @staticmethod
+    def _opening_history_complete(bars: List[Bar], start: datetime, end: datetime) -> bool:
+        if not bars:
+            return False
+        ordered = sorted(bar.start for bar in bars)
+        return ordered[0] <= start + timedelta(minutes=1) and ordered[-1] >= end - timedelta(minutes=1)
 
     async def _subscribe(self) -> None:
         unders = [w.underlying for w in self.watch if w.underlying]
