@@ -150,6 +150,13 @@
           <span class="num muted">{{ result.summary.validation.trades }} 筆・勝率 {{ pct(result.summary.validation) }}</span></div>
       </div>
 
+      <h2>累積損益曲線</h2>
+      <div class="card">
+        <EquityChart v-if="daily.length" :daily="daily" :split="result.meta?.split" />
+        <div v-else class="empty">沒有資料</div>
+        <div v-if="daily.length" class="small muted">點曲線可以看每一天<span v-if="result.meta?.split">　虛線：切分日</span></div>
+      </div>
+
       <h2>每日淨損益</h2>
       <div class="card">
         <svg v-if="daily.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" aria-label="回測每日淨損益">
@@ -158,10 +165,9 @@
           <rect v-for="(d, i) in daily" :key="d.trade_date" :x="i * bw + bw * 0.1" :width="Math.max(1, bw * 0.8)"
                 :y="d.net >= 0 ? y(d.net) : zero" :height="Math.abs(y(d.net) - zero)"
                 :class="d.net >= 0 ? 'u' : 'd'"><title>{{ d.trade_date }} {{ money(d.net) }}（{{ d.trades }} 筆）</title></rect>
-          <polyline :points="cumPts" class="cum" />
         </svg>
         <div v-else class="empty">沒有資料</div>
-        <div class="small muted">長條：每日淨損益（紅賺綠賠）　線：累計<span v-if="splitX !== null">　虛線：切分日</span></div>
+        <div class="small muted">紅賺綠賠<span v-if="splitX !== null">　虛線：切分日</span></div>
       </div>
 
       <template v-if="result.rejected">
@@ -180,7 +186,7 @@
             <summary class="small muted">展開</summary>
             <div v-for="[d, per] in pickDays" :key="d" class="pickday small">
               <span class="num muted">{{ d.slice(5) }}</span>
-              <span v-for="(codes, k) in per" :key="k"><b>{{ opt?.screener_kinds?.[k] || k }}</b> {{ codes.join('、') || '—' }}　</span>
+              <span v-for="(codes, k) in per" :key="k"><b>{{ opt?.screener_kinds?.[k] || k }}</b> {{ codes.map(nameCode).join('、') || '—' }}　</span>
             </div>
           </details>
         </div>
@@ -188,18 +194,27 @@
 
       <h2>交易明細（{{ result.trades.length }} 筆）</h2>
       <div class="card">
-        <table>
-          <thead><tr><th>日期</th><th>方向</th><th class="r">進→出</th><th class="r">淨損益</th><th>原因</th></tr></thead>
-          <tbody>
-            <tr v-for="(t, i) in shownTrades" :key="i">
-              <td class="num">{{ t.trade_date.slice(5) }} <span class="muted">{{ t.entry_ts.slice(11, 16) }}</span></td>
-              <td :class="t.side === 'long' ? 'up' : 'down'">{{ t.side === 'long' ? '多' : '空' }}</td>
-              <td class="r num">{{ t.entry_price }}→{{ t.exit_price }}</td>
-              <td class="r num" :class="pnlClass(t.net)">{{ money(t.net) }}</td>
-              <td class="small">{{ t.exit_reason }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <p v-if="result.trades.length" class="small muted tip">點一筆可以看當天走勢和進出場位置</p>
+        <div v-for="t in shownTrades" :key="tradeKey(t)" class="trade">
+          <button class="tbtn" :aria-expanded="opened === tradeKey(t)" @click="toggleTrade(t)">
+            <span>
+              <strong>{{ names[t.code] || t.code }}</strong> <span v-if="names[t.code]" class="small muted">{{ t.code }}</span>
+              <span :class="t.side === 'long' ? 'up' : 'down'">　{{ t.side === 'long' ? '多' : '空' }}</span>
+              <span class="small muted num"><br />{{ t.trade_date.slice(5) }} {{ t.entry_ts.slice(11, 16) }}～{{ t.exit_ts.slice(11, 16) }}　{{ t.entry_price }}→{{ t.exit_price }}　{{ t.exit_reason }}</span>
+            </span>
+            <span class="num" :class="pnlClass(t.net)">{{ money(t.net) }}</span>
+            <span class="muted arrow" aria-hidden="true">{{ opened === tradeKey(t) ? '▾' : '▸' }}</span>
+          </button>
+          <div v-if="opened === tradeKey(t)" class="tchart">
+            <div v-if="chart.loading" class="empty">載入走勢中…</div>
+            <p v-else-if="chart.error" class="error">{{ chart.error }}</p>
+            <template v-else>
+              <PriceChart :code="t.code" :bars="chart.bars" :or-high="chart.or_high ?? undefined" :or-low="chart.or_low ?? undefined" :trade="t"
+                          :label="`${names[t.code] || t.code} ${t.trade_date} 走勢`" empty-text="沒有這天的 K 棒" />
+              <div class="small muted">白點：進場　青點：出場　橘線：均價線　虛線框：開盤區間</div>
+            </template>
+          </div>
+        </div>
         <div v-if="!result.trades.length" class="empty">這段期間沒有交易</div>
         <button v-if="result.trades.length > shownTrades.length" class="btn wide" @click="showAll = true">
           顯示全部 {{ result.trades.length }} 筆
@@ -226,7 +241,9 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import EquityChart from '../components/EquityChart.vue'
+import PriceChart from '../components/PriceChart.vue'
 import { api, money, pnlClass } from '../store.js'
 
 const paramLabels = {
@@ -435,21 +452,39 @@ const cards = computed(() => [
 ])
 
 const daily = computed(() => result.value?.daily || [])
-const cum = computed(() => { let c = 0; return daily.value.map((d) => (c += d.net)) })
 const ext = computed(() => {
-  const vals = [...daily.value.map((d) => d.net), ...cum.value, 0]
+  const vals = [...daily.value.map((d) => d.net), 0]
   return [Math.min(...vals), Math.max(...vals)]
 })
 const y = (v) => 10 + (H - 20) * (1 - (v - ext.value[0]) / ((ext.value[1] - ext.value[0]) || 1))
 const zero = computed(() => y(0))
 const bw = computed(() => W / Math.max(1, daily.value.length))
-const cumPts = computed(() => cum.value.map((v, i) => `${(i * bw.value + bw.value / 2).toFixed(1)},${y(v).toFixed(1)}`).join(' '))
 const splitX = computed(() => {
   const s = result.value?.meta?.split
   if (!s) return null
   const i = daily.value.findIndex((d) => d.trade_date > s)
   return i <= 0 ? null : i * bw.value
 })
+
+// ---- 名稱、單筆走勢 ----
+const names = computed(() => result.value?.names || {})
+const nameCode = (c) => (names.value[c] ? `${names.value[c]} ${c}` : c)
+const tradeKey = (t) => `${t.code}-${t.entry_ts}`
+const opened = ref('')
+const chart = ref({ bars: [] })
+watch(result, () => { opened.value = '' })
+async function toggleTrade(t) {
+  const k = tradeKey(t)
+  if (opened.value === k) { opened.value = ''; return }
+  opened.value = k
+  chart.value = { bars: [], loading: true }
+  let next
+  try {
+    const q = new URLSearchParams({ code: t.code, day: t.trade_date, report: result.value.meta?.report || '' })
+    next = await api(`/api/backtest/chart?${q}`)
+  } catch (e) { next = { bars: [], error: e.message } }
+  if (opened.value === k) chart.value = next          // 等待時已經點了別筆就不要蓋掉
+}
 
 const shownTrades = computed(() => {
   const t = [...(result.value?.trades || [])].reverse()           // 新的在上面
@@ -493,7 +528,12 @@ onBeforeUnmount(() => clearInterval(tick))
 .split-line { stroke: var(--warn); stroke-dasharray: 4 4; opacity: .7; }
 .u { fill: var(--up); }
 .d { fill: var(--down); }
-.cum { fill: none; stroke: var(--accent); stroke-width: 2; }
+.tip { margin: 0 0 4px; }
+.trade { border-bottom: 1px solid var(--line); }
+.trade:last-of-type { border-bottom: none; }
+.tbtn { width: 100%; display: grid; grid-template-columns: 1fr auto 14px; gap: 10px; align-items: center; text-align: left;
+  background: none; border: none; padding: 11px 0; }
+.tchart { padding: 0 0 12px; }
 .report { width: 100%; background: none; border: none; border-bottom: 1px solid var(--line); text-align: left; }
 .report.active { background: #11161c; }
 .report .r { text-align: right; }

@@ -1,5 +1,5 @@
 <template>
-  <svg v-if="bars.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" :aria-label="`${code} 今日走勢`">
+  <svg v-if="bars.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" :aria-label="label || `${code} 今日走勢`">
     <line v-for="t in yTicks" :key="'g' + t" :x1="L" :x2="W - R" :y1="y(t)" :y2="y(t)" class="grid" />
     <text v-for="t in yTicks" :key="'t' + t" :x="W - R + 4" :y="y(t) + 4" class="axis">{{ t }}</text>
     <template v-if="orHigh != null">
@@ -16,10 +16,17 @@
     <g v-for="s in markers" :key="s.id">
       <path :d="s.side === 'long' ? tri(s.i, s.price, -1) : tri(s.i, s.price, 1)" :class="s.side === 'long' ? 'mu' : 'md'" />
     </g>
+    <g v-if="fill">
+      <line :x1="x(fill.a)" :y1="y(trade.entry_price)" :x2="x(fill.b)" :y2="y(trade.exit_price)" class="hold" />
+      <g v-for="m in fill.marks" :key="m.text">
+        <circle :cx="m.x" :cy="m.y" r="6" class="fillmark" :class="m.cls" />
+        <text :x="m.tx" :y="m.ty" class="filltext" :text-anchor="m.anchor">{{ m.text }}</text>
+      </g>
+    </g>
     <text :x="L" :y="H - 4" class="axis">{{ bars[0].start.slice(11, 16) }}</text>
     <text :x="W - R" :y="H - 4" class="axis" text-anchor="end">{{ bars[bars.length - 1].start.slice(11, 16) }}</text>
   </svg>
-  <div v-else class="empty">今天還沒有 K 棒</div>
+  <div v-else class="empty">{{ emptyText }}</div>
 </template>
 
 <script setup>
@@ -29,6 +36,8 @@ import { computed } from 'vue'
 const props = defineProps({
   code: String, bars: { type: Array, default: () => [] }, orHigh: Number, orLow: Number,
   signals: { type: Array, default: () => [] },
+  label: String, emptyText: { type: String, default: '今天還沒有 K 棒' },
+  trade: Object,                        // 回測的一筆交易：標出進場、出場
 })
 const W = 640, H = 300, L = 6, R = 52, T = 12, B = 20
 
@@ -43,7 +52,8 @@ const bw = computed(() => Math.max(1, step.value * 0.6))
 const yTicks = computed(() => {
   const n = 4
   const out = []
-  for (let k = 0; k <= n; k++) out.push(+(lo.value + ((hi.value - lo.value) * k) / n).toFixed(1))
+  const digits = hi.value < 50 ? 2 : hi.value < 1000 ? 1 : 0          // 低價股一檔不到 0.1 元，要多顯示一位
+  for (let k = 0; k <= n; k++) out.push(+(lo.value + ((hi.value - lo.value) * k) / n).toFixed(digits))
   return out
 })
 
@@ -68,6 +78,24 @@ const markers = computed(() => props.signals.map((s) => {
   return { id: s.id, i, price: s.price, side: s.side }
 }))
 
+const barAt = (ts) => {
+  const i = props.bars.findIndex((b) => b.start.slice(0, 16) >= ts.slice(0, 16))
+  return i < 0 ? props.bars.length - 1 : i
+}
+const fill = computed(() => {
+  const t = props.trade
+  if (!t || !props.bars.length) return null
+  const a = barAt(t.entry_ts), b = barAt(t.exit_ts)
+  const above = t.entry_price >= t.exit_price          // 價位高的標在上面、低的標在下面，文字不會疊在一起
+  const mark = (i, price, text, cls, up) => {
+    const right = x(i) > W * 0.6
+    return { x: x(i), y: y(price), text, cls, anchor: right ? 'end' : 'start', tx: x(i) + (right ? -10 : 10),
+      ty: Math.max(T + 14, Math.min(H - B - 4, y(price) + (up ? -12 : 24))) }
+  }
+  return { a, b, marks: [mark(a, t.entry_price, `${t.side === 'long' ? '買進' : '放空'} ${t.entry_price}`, 'in', above),
+    mark(b, t.exit_price, `${t.side === 'long' ? '賣出' : '回補'} ${t.exit_price}`, 'out', !above)] }
+})
+
 function tri(i, price, dir) {
   const cx = x(i)
   const cy = y(price) + dir * 10
@@ -85,4 +113,9 @@ function tri(i, price, dir) {
 .or { stroke: #8b939e; stroke-dasharray: 4 4; }
 .mu { fill: var(--up); }
 .md { fill: var(--down); }
+.hold { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.fillmark { stroke: #000; stroke-width: 2; }
+.fillmark.in { fill: var(--text); }
+.fillmark.out { fill: var(--accent); }
+.filltext { fill: var(--text); font-size: 17px; font-weight: 600; paint-order: stroke; stroke: #0d0f12; stroke-width: 5px; }
 </style>

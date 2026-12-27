@@ -82,6 +82,17 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         trader.store.set_setting(LAST_KEY, {"params": body.params, "enabled": body.enabled, "env": body.env},
                                  trader.clock.now(), record=False)
 
+    names_cache = Picker(trader.settings.data_path / "picker")
+
+    def with_names(res: Dict[str, Any]) -> Dict[str, Any]:
+        """補上這份結果用到的股票名稱（只讀本機快取）。選股時查到的名稱存在 meta，下市股票也有。"""
+        meta = res.get("meta") or {}
+        used = {t["code"] for t in res.get("trades") or []}
+        used |= {c for per in (meta.get("picks") or {}).values() for lst in per.values() for c in lst}
+        known = {**names_cache.names(), **{i["code"]: i["note"] for i in trader.watchlist_state()["items"] if i.get("note")},
+                 **(meta.get("names") or {})}
+        return {**res, "names": {c: known[c] for c in sorted(used) if known.get(c)}}
+
     def can_fetch() -> bool:
         return shioaji_data_broker(trader.broker) is not None
 
@@ -147,7 +158,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         try:
             fut = pool().submit(service.run_backtest, settings_now(), body.file, body.start, body.end, body.split,
                                 body.multiplier, body.params, body.enabled, None, None, body.env)
-            return await asyncio.wrap_future(fut)
+            return with_names(await asyncio.wrap_future(fut))
         except service.BacktestError as exc:
             raise bad(exc) from exc
         except BrokenProcessPool as exc:                     # 子程序掛掉（例如記憶體不足），下次重開一個
@@ -193,7 +204,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
                     eligible = None
                 need_close = ("close" in body.kinds or body.volume_filters) and scfg.min_closing_volume_ratio > 0
                 lookup = screener.ClosingVolumeLookup(get_broker) if need_close else None
-                picks, close_of, _ = multi.screened_picks(scfg, body.kinds, start, end, eligible, lookup,
+                picks, close_of, stock_names = multi.screened_picks(scfg, body.kinds, start, end, eligible, lookup,
                                                           body.volume_filters, progress)
                 if not picks:
                     raise service.BacktestError("這段期間沒有可以選股的交易日（資料可能還沒公布）")
@@ -209,10 +220,12 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
             extra = {"source": body.source, "data_note": "；".join(notes) or None}
             if picks is not None:
                 extra["picks"] = {d.isoformat(): per for d, per in picks.items()}
+                chosen = {c for per in picks.values() for lst in per.values() for c in lst}
+                extra["names"] = {c: stock_names[c] for c in sorted(chosen) if stock_names.get(c)}
             fut = pool().submit(service.run_loaded, cfg, bars, label, split_day,
                                 int(body.multiplier or service.DEFAULT_MULTIPLIER), None, trader.settings,
                                 prev_closes, extra)
-            job["result"] = fut.result()
+            job["result"] = with_names(fut.result())
             job["status"] = "done"
         except BrokenProcessPool:
             state["pool"] = None
@@ -265,9 +278,16 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
             raise HTTPException(404, "找不到這次回測（系統可能重啟過），請重新執行")
         return job
 
+    @app.get("/api/backtest/chart", dependencies=[guard])
+    def chart(code: str, day: str, report: str = ""):
+        try:
+            return service.chart_bars(trader.settings, code, day, report)
+        except service.BacktestError as exc:
+            raise bad(exc) from exc
+
     @app.get("/api/backtest/reports/{name}", dependencies=[guard])
     def report(name: str):
         try:
-            return service.load_report(trader.settings, name)
+            return with_names(service.load_report(trader.settings, name))
         except service.BacktestError as exc:
             raise HTTPException(404, str(exc)) from exc

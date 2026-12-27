@@ -409,3 +409,28 @@ def test_watchlist_exposes_limit(settings, store):
     assert client.put("/api/watchlist", json={"items": items}, headers=h).status_code == 400
     r = client.put("/api/watchlist", json={"items": items[:30]}, headers=h)
     assert r.status_code == 200 and len(r.json()["items"]) == 30 and r.json()["max"] == 30
+
+
+def test_backtest_names_and_trade_chart(settings, store):
+    import json
+    client, trader = _client(settings, store)
+    h = {"Authorization": "Bearer secret-token"}
+    picker = settings.data_path / "picker"
+    picker.mkdir(parents=True, exist_ok=True)
+    (picker / "twse_day_all_2027-01-05.json").write_text(json.dumps([{"Code": "AAAR1", "Name": "甲公司"}]), encoding="utf-8")
+    _write_bars(settings.data_path / "bars" / "AAAR1-test.csv", [make_day("AAAR1", DAY)])
+    res = client.post("/api/backtest/run", json={"file": "AAAR1-test.csv"}, headers=h).json()
+    assert res["names"] == {"AAAR1": "甲公司"} and res["trades"]
+    name = res["meta"]["report"]
+    assert client.get(f"/api/backtest/reports/{name}", headers=h).json()["names"] == {"AAAR1": "甲公司"}
+    q = {"code": "AAAR1", "day": DAY.isoformat(), "report": name}
+    c = client.get("/api/backtest/chart", params=q, headers=h).json()
+    assert len(c["bars"]) == 260 and (c["or_high"], c["or_low"]) == (502.0, 498.0)
+    # 系統選股／監控清單的回測讀月份快取；沒有資料回空的，不報錯
+    _write_bars(settings.data_path / "bars" / "cache" / "2330" / f"{DAY:%Y-%m}.csv", [make_day("2330", DAY)])
+    assert len(client.get("/api/backtest/chart", params={"code": "2330", "day": DAY.isoformat()}, headers=h).json()["bars"]) == 260
+    assert client.get("/api/backtest/chart", params={"code": "2331", "day": DAY.isoformat()}, headers=h).json()["bars"] == []
+    for bad in ({"code": "../x", "day": "2027-01-05"}, {"code": "2330", "day": "x"},
+                {"code": "2330", "day": "2027-01-05", "report": "../../x"}):
+        assert client.get("/api/backtest/chart", params=bad, headers=h).status_code == 400
+    assert client.get("/api/backtest/chart", params=q).status_code == 401

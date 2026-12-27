@@ -293,6 +293,40 @@ def run_loaded(cfg: Settings, bars, label: str, split_day: Optional[date], mult_
     return payload
 
 
+# ---- 單筆交易的當天走勢 ----
+def chart_bars(settings: Settings, code: str, day: str, report: str = "") -> Dict[str, Any]:
+    """某檔某天的 1 分 K（只讀本機，不連券商）與該次回測設定的開盤區間。"""
+    if not CODE_RE.match(code or ""):
+        raise BacktestError("股票代號格式不對")
+    d = parse_day(day, "日期")
+    if d is None:
+        raise BacktestError("請指定日期")
+    meta: Dict[str, Any] = {}
+    if report:
+        p = safe_child(reports_dir(settings), report) / "result.json"
+        if report.startswith("backtest-") and p.exists():
+            meta = json.loads(p.read_text(encoding="utf-8")).get("meta") or {}
+    paths = [bars_dir(settings) / "cache" / code / f"{d:%Y-%m}.csv"]
+    file = str(meta.get("file") or "")
+    if file.endswith(".csv") and NAME_RE.match(file):               # 單一 K 棒檔的回測
+        paths.insert(0, safe_child(bars_dir(settings), file, ".csv"))
+    bars: List = []
+    for p in paths:
+        if p.exists():
+            bars = [b for b in load_bars(p).get(d, []) if b.code == code]
+        if bars:
+            break
+    hi = lo = None
+    params = next((s.get("params") or {} for s in meta.get("strategies") or [] if s.get("name") == "orb_vwap"), None)
+    if bars and params is not None:
+        conf = {**REGISTRY["orb_vwap"].defaults, **params}
+        start = datetime.combine(d, datetime.strptime(conf["or_start"], "%H:%M").time())
+        box = [b for b in bars if start <= b.start < start + timedelta(minutes=int(conf["or_minutes"]))]
+        if box:
+            hi, lo = max(b.high for b in box), min(b.low for b in box)
+    return {"bars": [b.to_dict() for b in bars], "or_high": hi, "or_low": lo}
+
+
 # ---- 過去的報表 ----
 def list_reports(settings: Settings, limit: int = 30) -> List[Dict[str, Any]]:
     d = reports_dir(settings)
