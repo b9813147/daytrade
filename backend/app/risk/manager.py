@@ -46,6 +46,9 @@ STRICTER = {
     "stale_quote_seconds": -1, "order_ack_timeout_s": -1, "max_orders_per_minute": -1,
 }
 
+# 這些參數填 0 代表關閉（不設限制）
+OFF_WHEN_ZERO = ("max_daily_loss_pct", "max_consecutive_losses")
+
 
 class RiskManager:
     def __init__(self, cfg: RiskConfig, capital: float,
@@ -181,7 +184,7 @@ class RiskManager:
                 self._event("max_stops_per_code", code, f"{code} 今天不再交易")
         if net < 0:
             self.consecutive_losses += 1
-            if self.consecutive_losses >= self.cfg.max_consecutive_losses:
+            if 0 < self.cfg.max_consecutive_losses <= self.consecutive_losses:
                 self.paused_until = now + timedelta(minutes=self.cfg.pause_minutes)
                 self._event("consecutive_losses", self.consecutive_losses, f"暫停 {self.cfg.pause_minutes} 分鐘")
                 self.consecutive_losses = 0
@@ -191,6 +194,8 @@ class RiskManager:
     def update_pnl(self, realized: float, unrealized: float, now: datetime) -> bool:
         """更新損益；觸及單日最大虧損時回傳 True（呼叫端要全部平倉）。"""
         self.realized, self.unrealized = realized, unrealized
+        if self.cfg.max_daily_loss_pct <= 0:          # 0 = 不設單日虧損上限
+            return False
         limit = self.capital * self.cfg.max_daily_loss_pct / 100.0
         if realized + unrealized <= -limit and self.state is not SystemState.HALTED:
             self.halt(f"單日虧損 {realized + unrealized:,.0f} 元達上限 {limit:,.0f} 元", now)
@@ -221,9 +226,12 @@ class RiskManager:
             new = type(old)(new_value)
         except (TypeError, ValueError):
             return f"{key} 的值格式不對"
-        if new <= 0 and key not in ("pause_minutes",):
+        if new < 0 or (new == 0 and key not in ("pause_minutes",) + OFF_WHEN_ZERO):
             return f"{key} 必須大於 0"
-        if intraday and (new - old) * STRICTER[key] < 0:
+
+        def level(v):                                 # 0 = 關閉，等於沒有上限（最寬鬆）
+            return float("inf") if key in OFF_WHEN_ZERO and v == 0 else v
+        if intraday and (level(new) - level(old)) * STRICTER[key] < 0:
             return "盤中只能把風控調得更保守，不能放寬"
         return None
 

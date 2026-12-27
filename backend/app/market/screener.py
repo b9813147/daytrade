@@ -13,6 +13,9 @@
 摸頭型（kind="top"）另一組五項：漲多、乖離大（高於MA10）、近幾日爆量長上影線、
 從近期高點回落、最近一日收黑；同分時漲幅大者優先。
 
+收黑上漲型（kind="black"）：資料日收黑 K 但仍高於昨收、上影線與量比在設定範圍內、成交量達門檻，
+全部符合才列出，依成交量排序。不套用下面的候選池條件（成交值、振幅、量能），只看當沖資格。
+
 候選池（兩型共用）：資料日成交量 ≥ min_volume_lots 張、13:30 收盤集合競價量
 > 當天總量 × min_closing_volume_ratio（尾盤爆量，用 Shioaji 1分K 檢查），以及今日具當沖資格的上市普通股，近 5 日平均成交值 ≥ min_trade_value_twd，
 近 amplitude_days 日平均振幅 ≥ min_avg_amplitude_pct。
@@ -28,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, time as dtime
@@ -76,6 +80,7 @@ class DayBar:
     trade_value: float   # 元
     foreign_net: float | None = None  # 股；None = 當天沒有法人資料
     trust_net: float | None = None    # 投信買賣超（股）；None = 當天沒有法人資料
+    reference: float | None = None    # 當天的參考價（平常 = 昨收）；None = 除權息日等，證交所沒有給漲跌
 
 
 @dataclass
@@ -255,16 +260,65 @@ CLOSE_CONDITION_LABELS = {
     "trust_buy": "投信買超",
 }
 
-KINDS = {"weak": "弱勢型", "top": "摸頭型", "close": "尾盤爆量型"}
+# 收黑上漲型（kind="black"）：五項全部符合才算
+BLACK_CONDITION_LABELS = {
+    "black_candle": "收黑 K",
+    "above_prev": "收盤高於昨收",
+    "shadow_range": "上影線在範圍內",
+    "volume_ratio": "量比在範圍內",
+    "volume": "當天量達門檻",
+}
+
+
+def check_above_prev(bars: list[DayBar], cfg: ShortScreenerConfig) -> tuple[bool, str]:
+    if len(bars) < 2:
+        return False, "資料不足"
+    b = bars[-1]
+    ref = b.reference or bars[-2].close          # 除權息後用參考價才比得準；沒有就用前一天收盤
+    return b.close > ref, f"收{b.close:g} vs 昨收{ref:g}"
+
+
+def check_shadow_range(bars: list[DayBar], cfg: ShortScreenerConfig) -> tuple[bool, str]:
+    b = bars[-1]
+    shadow = round((b.high - b.close) / b.close, 6)      # 去掉浮點誤差，剛好 1%／2% 要算符合
+    return (cfg.black_shadow_min_pct <= shadow <= cfg.black_shadow_max_pct,
+            f"高{b.high:g} 收{b.close:g}，{shadow:.2%}（{cfg.black_shadow_min_pct:.1%}～{cfg.black_shadow_max_pct:.1%}）")
+
+
+def check_volume_ratio(bars: list[DayBar], cfg: ShortScreenerConfig) -> tuple[bool, str]:
+    if len(bars) < 2 or bars[-2].volume <= 0:
+        return False, "資料不足"
+    ratio = bars[-1].volume / bars[-2].volume
+    return (cfg.black_volume_ratio_min <= ratio <= cfg.black_volume_ratio_max,
+            f"前一天的 {ratio:.2f} 倍（{cfg.black_volume_ratio_min:g}～{cfg.black_volume_ratio_max:g}）")
+
+
+def check_black_volume(bars: list[DayBar], cfg: ShortScreenerConfig) -> tuple[bool, str]:
+    lots = bars[-1].volume / 1000
+    return lots > cfg.black_min_volume_lots, f"當天 {lots:,.0f} 張（門檻 > {cfg.black_min_volume_lots:,} 張）"
+
+
+_BLACK_CHECKS = {
+    "black_candle": check_black_candle,
+    "above_prev": check_above_prev,
+    "shadow_range": check_shadow_range,
+    "volume_ratio": check_volume_ratio,
+    "volume": check_black_volume,
+}
+
+KINDS = {"weak": "弱勢型", "top": "摸頭型", "close": "尾盤爆量型", "black": "收黑上漲型"}
+VOLUME_FILTER_KINDS = ("weak", "top")            # 「加上量能條件」只對這兩型有作用
 
 
 def condition_labels(kind: str) -> dict[str, str]:
-    return {"top": TOP_CONDITION_LABELS, "close": CLOSE_CONDITION_LABELS}.get(kind, CONDITION_LABELS)
+    return {"top": TOP_CONDITION_LABELS, "close": CLOSE_CONDITION_LABELS,
+            "black": BLACK_CONDITION_LABELS}.get(kind, CONDITION_LABELS)
 
 
 def min_conditions(cfg: ShortScreenerConfig, kind: str) -> int:
     close_required = len(CLOSE_CONDITION_LABELS) - (0 if cfg.close_require_trust_buy else 1)
-    return {"top": cfg.top_min_conditions, "close": close_required}.get(kind, cfg.min_conditions)
+    return {"top": cfg.top_min_conditions, "close": close_required,
+            "black": len(BLACK_CONDITION_LABELS)}.get(kind, cfg.min_conditions)
 
 
 def _check_trust_buy(bars: list[DayBar], cfg: ShortScreenerConfig) -> tuple[bool, str]:
@@ -290,7 +344,7 @@ def evaluate(
     symbol: str, name: str, bars: list[DayBar], cfg: ShortScreenerConfig, kind: str = "weak"
 ) -> ScreenResult:
     conditions, details = {}, {}
-    checks = {"top": _TOP_CHECKS, "close": {"volume": _check_day_volume, "trust_buy": _check_trust_buy}}.get(kind, _CHECKS)
+    checks = {"top": _TOP_CHECKS, "black": _BLACK_CHECKS, "close": {"volume": _check_day_volume, "trust_buy": _check_trust_buy}}.get(kind, _CHECKS)
     for key, check in checks.items():
         conditions[key], details[key] = check(bars, cfg)
     recent = bars[-cfg.foreign_sell_days:]
@@ -327,6 +381,8 @@ def rank(
     `closing_stats(symbol, day)` -> ClosingStats for that day's 13:30
     closing auction (None = unknown); it's the only I/O, called only for
     candidates that passed everything else."""
+    if kind == "black":
+        return _rank_black(history, names, eligible, cfg)
     use_volume = volume_filters or kind == "close"
     results = []
     for symbol, bars in history.items():
@@ -373,6 +429,22 @@ def rank(
             if len(picked) >= cfg.target_count:
                 break
     return picked
+
+
+def _rank_black(history: dict[str, list[DayBar]], names: dict[str, str], eligible: set[str] | None,
+                cfg: ShortScreenerConfig) -> list[ScreenResult]:
+    """收黑上漲型：五項全部符合，依成交量排序。量比要跟「前一個交易日」比，前一天沒交易的不算。"""
+    days = sorted({b.day for bars in history.values() for b in bars[-2:]})
+    prev_day = days[-2] if len(days) >= 2 else None
+    results = []
+    for symbol, bars in history.items():
+        if (eligible is not None and symbol not in eligible) or len(bars) < 2 or bars[-2].day != prev_day:
+            continue
+        r = evaluate(symbol, names.get(symbol, ""), bars, cfg, "black")
+        if r.score >= min_conditions(cfg, "black"):
+            results.append(r)
+    results.sort(key=lambda r: r.day_volume_lots, reverse=True)
+    return results[: cfg.black_target_count] if cfg.black_target_count > 0 else results
 
 
 def _rank_by_closing_spike(candidates: list[ScreenResult], cfg: ShortScreenerConfig, closing_stats) -> list[ScreenResult]:
@@ -523,8 +595,19 @@ def _parse_quotes(data: dict) -> dict[str, tuple[str, DayBar]]:
         vol, value = _num(row[idx["成交股數"]]), _num(row[idx["成交金額"]])
         if None in (o, h, l, c, vol, value) or c <= 0:
             continue  # no trade that day ("--")
-        out[code] = (row[idx["證券名稱"]].strip(), DayBar(date.min, o, h, l, c, vol, value))
+        out[code] = (row[idx["證券名稱"]].strip(),
+                     DayBar(date.min, o, h, l, c, vol, value, reference=_reference(row, idx, c)))
     return out
+
+
+def _reference(row: list, idx: dict, close: float) -> float | None:
+    """由「漲跌(+/-)」與「漲跌價差」反推參考價。除權息等日子標記為 X，不比價，回傳 None。"""
+    if "漲跌(+/-)" not in idx or "漲跌價差" not in idx:
+        return None
+    sign, diff = re.sub(r"<[^>]*>", "", str(row[idx["漲跌(+/-)"]])).strip(), _num(row[idx["漲跌價差"]])
+    if diff is None or sign not in ("+", "-", ""):
+        return None
+    return round(close - (diff if sign == "+" else -diff if sign == "-" else 0.0), 2)
 
 
 def _parse_foreign(data: dict) -> dict[str, float]:
@@ -599,7 +682,7 @@ def load_history(
             history.setdefault(code, []).append(
                 DayBar(d, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.trade_value,
                        # Published T86 but not listed = 投信 didn't trade it (0); no T86 = unknown.
-                       foreign.get(code), trust.get(code, 0.0) if foreign else None)
+                       foreign.get(code), trust.get(code, 0.0) if foreign else None, bar.reference)
             )
     logger.info("選股資料：%d 個交易日（%s ~ %s），%d 檔上市股",
                 len(per_day), per_day[0][0] if per_day else "-", per_day[-1][0] if per_day else "-", len(history))
@@ -615,7 +698,7 @@ class ScreenOutcome:
     volume_filters: bool = False
 
     def to_jsonable(self) -> dict:
-        label = KINDS[self.kind] + ("＋量能條件" if self.volume_filters and self.kind != "close" else "")
+        label = KINDS[self.kind] + ("＋量能條件" if self.volume_filters and self.kind in VOLUME_FILTER_KINDS else "")
         return {
             "kind": self.kind,
             "kind_label": label,

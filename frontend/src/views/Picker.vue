@@ -10,21 +10,22 @@
     </div>
     <p v-if="wlError" class="error">{{ wlError }}</p>
 
-    <!-- ===== 做空選股（stocksell 的三種類型）===== -->
+    <!-- ===== 做空選股 ===== -->
     <template v-if="tab === 'screen'">
       <div class="card form">
         <p class="small muted">
-          用盤後證交所資料（上市股、今天可當沖）找做空候選，條件跟 stocksell 一樣。每天第一次執行要下載約一個月的資料（約 2～5 分鐘），之後很快。
+          用盤後證交所資料（上市股、今天可當沖）找做空候選；前三種的條件跟 stocksell 一樣。每天第一次執行要下載約一個月的資料（約 2～5 分鐘），之後很快。
           下午 4 點半前用的是前一個交易日的資料。
         </p>
         <div class="kinds">
           <label v-for="(label, k) in KINDS" :key="k" class="check"><input v-model="kinds" type="checkbox" :value="k" /> {{ label }}</label>
         </div>
         <details class="small muted">
-          <summary>三種類型的條件</summary>
+          <summary>各類型的條件</summary>
           <p><b>弱勢型</b>：五項各 1 分，至少 {{ v.min_conditions }} 項——外資連續賣超、反彈無法突破前高、下跌放量反彈量縮、跌破 5 日與 10 日均線、尖點爆量長上影線；只看近 {{ v.amplitude_days }} 日平均振幅 ≥ {{ pct(v.min_avg_amplitude_pct) }}。回測顯示這五項本身沒有預測隔日當沖報酬的能力，請當參考。</p>
           <p><b>摸頭型</b>：五項各 1 分，至少 {{ v.top_min_conditions }} 項——漲多、乖離大（高於 MA10）、近幾日爆量長上影線、從高點回落、最近一日收黑<template v-if="v.top_require_extended">；必須漲多或乖離大</template>。回測中隔日開盤直接空、搭配停損，超過一半被停損，較適合等盤中反轉確認再進場。</p>
           <p><b>尾盤爆量型</b>：不看上面兩型的條件，只看當天成交量 ≥ {{ lots(v.min_volume_lots) }}、13:30 收盤量 > 全天 {{ pct(v.min_closing_volume_ratio) }}、收盤那一盤拉抬 > {{ pct(v.closing_auction_min_gain_pct) }}<template v-if="v.close_require_trust_buy">、當天投信買超</template>；依收盤量占比排序。需要永豐的 1 分 K。</p>
+          <p><b>收黑上漲型</b>：全部符合才列出——收黑 K（收盤 &lt; 開盤）但仍高於昨收、上影線（最高比收盤高）{{ pct(v.black_shadow_min_pct) }}～{{ pct(v.black_shadow_max_pct) }}、當天量是前一天的 {{ v.black_volume_ratio_min }}～{{ v.black_volume_ratio_max }} 倍、成交量 > {{ Number(v.black_min_volume_lots || 0).toLocaleString() }} 張；依成交量排序。用預設條件回測，隔日開盤空、收盤補，2024、2025 扣成本後每筆平均都賠約 0.5%，請當觀察用。</p>
           <p>數字都可以在「條件」分頁修改。</p>
         </details>
         <label class="check"><input v-model="volumeFilters" type="checkbox" /> 弱勢型／摸頭型加上量能條件（當天 ≥ {{ lots(v.min_volume_lots) }}＋尾盤爆量）</label>
@@ -140,7 +141,7 @@
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { api, money, pnlClass } from '../store.js'
 
-const KINDS = { weak: '弱勢型', top: '摸頭型', close: '尾盤爆量型' }
+const KINDS = { weak: '弱勢型', top: '摸頭型', close: '尾盤爆量型', black: '收黑上漲型' }
 const UNITS = { pct: '%', lots: '張', twd: '元', days: '天', x: '倍', n: '' }
 
 // ---- 選股條件（存在後端，介面可改）----

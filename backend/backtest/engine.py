@@ -153,6 +153,8 @@ class BacktestEngine:
         risk.reset_day(day)
         ctx = _Ctx(self.specs, _t(self.s.schedule.stock_open))
         limits = {c: limit_prices(p) for c, p in prev_close.items()}
+        for c, spec in self.specs.items():          # 策略算停利上限要用當天的漲跌停
+            spec.limit_up, spec.limit_down = limits.get(c, (0.0, 0.0))
         positions: Dict[str, _Pos] = {}
         pending_entry: Dict[str, Tuple] = {}       # code → (signal, qty)
         pending_exit: Dict[str, str] = {}          # code → 原因
@@ -225,6 +227,9 @@ class BacktestEngine:
             for c, reason in out.exits:
                 if c in positions:
                     pending_exit[c] = reason
+            for c, new_stop in out.stop_moves:
+                if c in positions:
+                    positions[c].stop = new_stop
             for sig in out.signals:
                 now = ctx._now
                 if sig.side is Side.SHORT and not self.s.trading.allow_short:
@@ -257,12 +262,14 @@ class BacktestEngine:
 
 
 class _PosView:
-    """給策略看的持倉（只需要方向與策略名稱）。"""
+    """給策略看的持倉（方向、策略名稱、成本與停損）。"""
 
     def __init__(self, pos: _Pos):
         self.side = pos.side
         self.strategy = pos.strategy
         self.code = pos.code
+        self.avg_price = pos.entry_price
+        self.stop = pos.stop
 
 
 def split_result(res: BTResult, split: Optional[date]) -> Dict[str, Dict]:

@@ -133,7 +133,16 @@ async def _serve(trader, settings: Settings, secrets: Secrets, run_trader: bool)
                 except Exception:  # noqa: BLE001
                     log.exception("排程執行失敗")
                 await asyncio.sleep(1.01 - datetime.now().microsecond / 1e6)  # 對齊整秒
-        tasks = [asyncio.create_task(trader.consume_forever()), asyncio.create_task(ticker())]
+
+        async def journal_loop():                    # 模擬當沖日誌：停損、收盤前平倉。在執行緒跑，不卡住交易主迴圈
+            while True:
+                try:
+                    await asyncio.to_thread(app.state.journal.tick)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("日誌檢查失敗，稍後再試：%s", exc)
+                await asyncio.sleep(5)
+        tasks = [asyncio.create_task(trader.consume_forever()), asyncio.create_task(ticker()),
+                 asyncio.create_task(journal_loop())]
     log.info("API 與前端：http://%s:%s", settings.api.host, settings.api.port)
     try:
         await server.serve()

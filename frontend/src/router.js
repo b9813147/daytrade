@@ -9,6 +9,7 @@ const routes = [
   { path: '/symbols/:code', component: () => import('./views/SymbolDetail.vue'), meta: { title: '個股' } },
   { path: '/picker', component: () => import('./views/Picker.vue'), meta: { title: '選股' } },
   { path: '/trades', component: () => import('./views/Trades.vue'), meta: { title: '交易' } },
+  { path: '/journal', component: () => import('./views/Journal.vue'), meta: { title: '日誌' } },
   { path: '/performance', component: () => import('./views/Performance.vue'), meta: { title: '績效' } },
   { path: '/backtest', component: () => import('./views/Backtest.vue'), meta: { title: '回測' } },
   { path: '/settings', component: () => import('./views/Settings.vue'), meta: { title: '設定' } },

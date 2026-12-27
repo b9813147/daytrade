@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from ..broker.base import shioaji_data_broker
 from ..config import RiskConfig
 from ..trader import Trader
 
@@ -42,6 +43,7 @@ class RunBody(BaseModel):
     multiplier: Optional[int] = None
     params: Dict[str, Dict[str, Any]] = {}
     enabled: Dict[str, bool] = {}
+    env: Dict[str, Dict[str, Any]] = {}            # 回測用的風控／成本／時間
 
 
 class JobBody(BaseModel):
@@ -54,6 +56,9 @@ class JobBody(BaseModel):
     enabled: Dict[str, bool] = {}
     kinds: List[str] = ["weak", "top", "close"]
     volume_filters: bool = False
+    env: Dict[str, Dict[str, Any]] = {}
+
+LAST_KEY = "backtest.last"            # 上次回測用的參數，下次打開回測頁自動帶入
 
 
 def register(app: FastAPI, trader: Trader, guard) -> None:
@@ -73,8 +78,12 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         s.risk = RiskConfig(**vars(trader.risk.cfg))        # 用設定頁目前的風控參數
         return s
 
+    def remember(body) -> None:
+        trader.store.set_setting(LAST_KEY, {"params": body.params, "enabled": body.enabled, "env": body.env},
+                                 trader.clock.now(), record=False)
+
     def can_fetch() -> bool:
-        return getattr(trader.broker, "name", "") == "shioaji"
+        return shioaji_data_broker(trader.broker) is not None
 
     @app.get("/api/backtest/options", dependencies=[guard])
     def options():
@@ -82,6 +91,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         return {
             "files": service.list_bar_files(s), "reports": service.list_reports(s),
             "strategies": service.strategy_options(s),
+            "env": service.env_options(settings_now()), "last": trader.store.get_setting(LAST_KEY) or {},
             "watchlist": [{"code": i["code"], "note": i.get("note", "")} for i in trader.watchlist_state()["items"]],
             "screener_kinds": screener.KINDS,
             "default_multiplier": service.DEFAULT_MULTIPLIER, "slippage_ticks": s.costs.slippage_ticks_backtest,
@@ -101,7 +111,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         out = service.bars_dir(trader.settings) / f"{code}-{start}-{end}.csv"
 
         def work() -> int:
-            broker = trader.broker
+            broker = shioaji_data_broker(trader.broker)
             if broker.api is not None:
                 return service.fetch_kbars(broker, code, start, end, out)
             from ..broker.shioaji_broker import ShioajiBroker        # 主程序還沒登入時，臨時登入一次
@@ -128,10 +138,15 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
     async def run(body: RunBody):
         if state["running"]:
             raise HTTPException(409, "已經有回測在跑，請等它結束")
+        try:
+            service.apply_params(settings_now(), body.params, body.enabled, body.env)    # 先檢查，錯了馬上回
+        except service.BacktestError as exc:
+            raise bad(exc) from exc
+        remember(body)
         state["running"] = True
         try:
             fut = pool().submit(service.run_backtest, settings_now(), body.file, body.start, body.end, body.split,
-                                body.multiplier, body.params, body.enabled)
+                                body.multiplier, body.params, body.enabled, None, None, body.env)
             return await asyncio.wrap_future(fut)
         except service.BacktestError as exc:
             raise bad(exc) from exc
@@ -148,8 +163,8 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         temp = []
 
         def get_broker():
-            b = trader.broker
-            if getattr(b, "name", "") != "shioaji":
+            b = shioaji_data_broker(trader.broker)
+            if b is None:
                 raise RuntimeError("目前沒有連 Shioaji，抓不到 1 分 K")
             if b.api is not None:
                 return b
@@ -188,7 +203,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
             if cache.fetched:
                 notes.append(f"這次從永豐下載了 {cache.fetched} 個「股票／月份」的 1 分 K，之後會用本機快取")
             progress("回測中…")
-            cfg = service.apply_params(settings_now(), body.params, body.enabled)
+            cfg = service.apply_params(settings_now(), body.params, body.enabled, body.env)
             kinds_label = "＋".join(screener.KINDS[k] for k in body.kinds)
             label = f"系統選股（{kinds_label}）" if body.source == "screened" else "監控清單（" + "、".join(codes or []) + "）"
             extra = {"source": body.source, "data_note": "；".join(notes) or None}
@@ -225,10 +240,15 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
             raise HTTPException(400, "請填開始與結束日期，且開始不能晚於結束")
         if (end - start).days > multi.MAX_DAYS:
             raise HTTPException(400, f"一次最多回測 {multi.MAX_DAYS} 天，請縮短期間")
+        try:
+            service.apply_params(settings_now(), body.params, body.enabled, body.env)    # 先檢查，錯了馬上回
+        except service.BacktestError as exc:
+            raise bad(exc) from exc
         if not can_fetch():
             raise HTTPException(400, "目前沒有連 Shioaji（例如重播模式），抓不到 1 分 K")
         if state["running"]:
             raise HTTPException(409, "已經有回測在跑，請等它結束")
+        remember(body)
         state["running"] = True
         job = {"id": uuid.uuid4().hex[:12], "status": "running", "progress": "準備中…", "result": None,
                "error": None, "started": datetime.now().isoformat(timespec="seconds")}

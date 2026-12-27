@@ -164,10 +164,46 @@ def _cast(value: Any, default: Any, label: str) -> Any:
         raise BacktestError(f"參數 {label} 的值 {value!r} 不對") from exc
 
 
+# 回測頁可以另外調整的風控／成本／時間（只影響回測，不改實盤）
+ENV_FIELDS: Dict[str, List[str]] = {
+    "risk": ["max_open_positions", "max_trades_per_day", "max_stops_per_code", "max_daily_loss_pct",
+             "max_consecutive_losses", "pause_minutes", "min_volume_5m", "max_slippage_ticks"],
+    "costs": ["fee_discount", "fee_min", "slippage_ticks_backtest"],
+    "schedule": ["trading_start", "exit_only", "flatten_1"],
+}
+# 填 0 代表關閉的風控欄位；其他風控欄位要大於 0
+ENV_ZERO_OK = {"max_daily_loss_pct", "max_consecutive_losses", "pause_minutes", "max_slippage_ticks"}
+
+
+def env_options(settings: Settings) -> Dict[str, Dict[str, Any]]:
+    """回測頁「風控／成本／時間」目前的值（設定檔＋設定頁）。"""
+    return {sec: {k: getattr(getattr(settings, sec), k) for k in keys} for sec, keys in ENV_FIELDS.items()}
+
+
+def _apply_env(s: Settings, env: Optional[Dict[str, Dict[str, Any]]]) -> None:
+    for sec, values in (env or {}).items():
+        if sec not in ENV_FIELDS:
+            raise BacktestError(f"不認得的設定區塊：{sec}")
+        obj = getattr(s, sec)
+        for k, v in (values or {}).items():
+            if k not in ENV_FIELDS[sec]:
+                raise BacktestError(f"{sec} 沒有可以在回測調整的 {k}")
+            new = _cast(v, getattr(obj, k), k)
+            if isinstance(new, (int, float)) and not isinstance(new, bool):
+                if new < 0 or (new == 0 and sec == "risk" and k not in ENV_ZERO_OK):
+                    raise BacktestError(f"{k} 的值 {v} 不對")
+            setattr(obj, k, new)
+    sch = s.schedule
+    if not (sch.trading_start <= sch.exit_only <= sch.flatten_1 <= "13:25"):
+        raise BacktestError("時間要由早到晚：最早進場 ≤ 停止開新倉 ≤ 強制出場 ≤ 13:25")
+
+
 def apply_params(settings: Settings, overrides: Optional[Dict[str, Dict[str, Any]]],
-                 enabled: Optional[Dict[str, bool]] = None) -> Settings:
-    """回傳套用策略參數後的設定副本（不改動原本的設定）。"""
+                 enabled: Optional[Dict[str, bool]] = None,
+                 env: Optional[Dict[str, Dict[str, Any]]] = None) -> Settings:
+    """回傳套用策略參數（與回測用的風控／成本／時間）後的設定副本（不改動原本的設定）。"""
     s = copy.deepcopy(settings)
+    _apply_env(s, env)
     by_name = {c.name: c for c in s.strategies}
     for name, params in (overrides or {}).items():
         cfg = by_name.get(name)
@@ -203,7 +239,8 @@ def _payload(summary: Dict, trades: List[Dict], days: List[str], rejected: List[
 def run_backtest(settings: Settings, file: str, start: Optional[str] = None, end: Optional[str] = None,
                  split: Optional[str] = None, multiplier: Optional[int] = None,
                  params: Optional[Dict[str, Dict[str, Any]]] = None, enabled: Optional[Dict[str, bool]] = None,
-                 bars_path: Optional[Path] = None, out_dir: Optional[Path] = None) -> Dict[str, Any]:
+                 bars_path: Optional[Path] = None, out_dir: Optional[Path] = None,
+                 env: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """跑一次回測、寫報表，回傳給前端的結果。bars_path 給命令列用（可以是任意路徑）。"""
     path = bars_path or safe_child(bars_dir(settings), file, ".csv")
     if not path.exists():
@@ -212,7 +249,7 @@ def run_backtest(settings: Settings, file: str, start: Optional[str] = None, end
     mult_default = int(multiplier or DEFAULT_MULTIPLIER)
     if mult_default <= 0:
         raise BacktestError("每點價值要大於 0")
-    cfg = apply_params(settings, params, enabled)
+    cfg = apply_params(settings, params, enabled, env)
 
     try:
         bars = load_bars(path)
@@ -244,7 +281,7 @@ def run_loaded(cfg: Settings, bars, label: str, split_day: Optional[date], mult_
         "start": min(bars).isoformat(), "end": max(bars).isoformat(), "split": split_day.isoformat() if split_day else None,
         "multipliers": {c: s.multiplier for c, s in specs.items()},
         "strategies": [{"name": c.name, "enabled": c.enabled, "params": dict(c.params)} for c in cfg.strategies],
-        "risk": asdict(cfg.risk), "slippage_ticks": cfg.costs.slippage_ticks_backtest,
+        "risk": asdict(cfg.risk), "slippage_ticks": cfg.costs.slippage_ticks_backtest, "env": env_options(cfg),
         **(extra_meta or {}),
     }
     out = out_dir or reports_dir(settings) / f"backtest-{created:%Y%m%d-%H%M%S-%f}"

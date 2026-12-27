@@ -4,8 +4,15 @@
 - 開盤區間：09:00 開盤後 or_minutes 分鐘內的最高、最低價。
 - 多單：K 棒收盤突破區間高點、收在 VWAP 之上、量能達近 vol_lookback 根均量的 vol_mult 倍。
 - 空單：對稱。
-- 停損：開盤區間另一端或 stop_pct%，取離進場價較近者；停利 = 風險 × reward_risk。
+- 停損：開盤區間另一端（再加 stop_buffer_pct% 緩衝）或 stop_pct%，取離進場價較近者。
+- 停利：take_profit_pct > 0 時固定 %，否則 = 風險 × reward_risk。停利不會超過漲跌停價前一檔
+  （碰不到的價格掛了也成交不了）；min_reward_risk > 0 時，被限制後報酬風險比不夠就不進場。
+- 保本移停：breakeven_trigger_pct > 0 時，收盤獲利達這個 % 後停損移到成本價。
 - 策略出場：持有多單時收盤跌破 VWAP 超過緩衝（空單相反）。
+
+stop_buffer_pct=3、stop_pct=3、take_profit_pct=5、min_reward_risk=1.5、breakeven_trigger_pct=3
+對應 stocksell 的 structural_stop_buffer_pct / stop_loss_pct / take_profit_pct /
+min_reward_risk_ratio / ratchet（take_profit_pct × ratchet_trigger_ratio）。
 
 這是驗證整套流程用的第一個策略，參數未經最佳化，上線前請先回測。
 """
@@ -44,7 +51,11 @@ class OrbVwapStrategy(Strategy):
         "vol_lookback": 10,
         "vol_mult": 1.5,
         "stop_pct": 1.0,
+        "stop_buffer_pct": 0.0,         # 結構停損＝開盤區間另一端再往外加這個 %
         "reward_risk": 2.0,
+        "take_profit_pct": 0.0,         # > 0：固定停利 %（取代 reward_risk）
+        "min_reward_risk": 0.0,         # > 0：停利被漲跌停限制後，報酬風險比低於這個就不進場
+        "breakeven_trigger_pct": 0.0,   # > 0：收盤獲利達這個 % 後停損移到成本價
         "vwap_exit_buffer_pct": 0.2,
         "min_range_ticks": 3,
         "last_entry": "12:30",
@@ -109,7 +120,8 @@ class OrbVwapStrategy(Strategy):
 
         entry = bar.close
         pct_stop = entry * (1 - side.sign * float(p["stop_pct"]) / 100)
-        struct_stop = st.or_low if side is Side.LONG else st.or_high
+        buf = float(p["stop_buffer_pct"]) / 100
+        struct_stop = st.or_low * (1 - buf) if side is Side.LONG else st.or_high * (1 + buf)
         stop = max(pct_stop, struct_stop) if side is Side.LONG else min(pct_stop, struct_stop)
         stop = round_to_tick(stop)
         if side is Side.LONG and stop >= entry:
@@ -117,7 +129,18 @@ class OrbVwapStrategy(Strategy):
         if side is Side.SHORT and stop <= entry:
             stop = add_ticks(entry, 1)
         risk = abs(entry - stop)
-        target = round_to_tick(entry + side.sign * risk * float(p["reward_risk"]))
+        tp_pct = float(p["take_profit_pct"])
+        if tp_pct > 0:
+            target = round_to_tick(entry * (1 + side.sign * tp_pct / 100))
+        else:
+            target = round_to_tick(entry + side.sign * risk * float(p["reward_risk"]))
+        target = self._cap_target(bar.code, side, target, ctx)
+        reward = (target - entry) * side.sign
+        if reward <= 0:
+            return None                 # 已經貼著漲跌停，沒有獲利空間
+        min_rr = float(p["min_reward_risk"])
+        if min_rr > 0 and risk > 0 and reward / risk < min_rr:
+            return None                 # 離漲跌停太近，獲利空間不夠；之後的 K 棒還可以再判斷
         st.entries += 1
         return Signal(
             id=f"{bar.code}-{bar.start:%Y%m%d%H%M}-{self.name}", ts=bar.start + timedelta(minutes=1),
@@ -128,6 +151,32 @@ class OrbVwapStrategy(Strategy):
                         "volume": bar.volume, "avg_volume": round(avg_vol, 1),
                         "vol_ratio": round(bar.volume / avg_vol, 2)},
         )
+
+    @staticmethod
+    def _cap_target(code: str, side: Side, target: float, ctx: StrategyContext) -> float:
+        """停利不超過漲跌停價前一檔；不知道漲跌停（沒有前一日收盤）就不限制。"""
+        try:
+            spec = ctx.spec(code)
+        except (KeyError, AttributeError, NotImplementedError):
+            return target
+        if side is Side.LONG and spec.limit_up > 0:
+            return min(target, add_ticks(spec.limit_up, -1))
+        if side is Side.SHORT and spec.limit_down > 0:
+            return max(target, add_ticks(spec.limit_down, 1))
+        return target
+
+    def adjust_stop(self, position, bar: Bar, ctx: StrategyContext) -> Optional[float]:
+        trigger = float(self.params["breakeven_trigger_pct"])
+        entry = getattr(position, "avg_price", None)
+        if trigger <= 0 or not entry:
+            return None
+        sign = position.side.sign
+        stop = position.stop
+        if stop is not None and (stop - entry) * sign >= 0:
+            return None                 # 停損已經在成本價或更好的位置
+        if (bar.close - entry) * sign / entry * 100 >= trigger:
+            return round_to_tick(entry)
+        return None
 
     def on_signal_result(self, signal: Signal, accepted: bool) -> None:
         if not accepted:

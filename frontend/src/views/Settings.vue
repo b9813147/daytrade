@@ -67,8 +67,8 @@ import { api, logout, refresh, state } from '../store.js'
 const labels = {
   max_slippage_ticks: '單筆最大滑價（檔）', max_qty_per_order: '單筆最大張數', max_positions_per_code: '同標的最大持倉',
   max_stops_per_code: '同標的單日停損次數', min_best_level_qty: '最佳一檔掛單量下限', min_volume_5m: '近 5 分鐘成交量下限',
-  max_open_positions: '同時持倉檔數', max_margin_usage_pct: '交易額度使用率上限 %', max_daily_loss_pct: '單日最大虧損 %',
-  max_trades_per_day: '單日最大交易次數', max_consecutive_losses: '連續虧損次數', pause_minutes: '連續虧損暫停分鐘',
+  max_open_positions: '同時持倉檔數', max_margin_usage_pct: '交易額度使用率上限 %', max_daily_loss_pct: '單日最大虧損 %（0 = 不限）',
+  max_trades_per_day: '單日最大交易次數', max_consecutive_losses: '連續虧損次數（0 = 不暫停）', pause_minutes: '連續虧損暫停分鐘',
   stale_quote_seconds: '報價中斷秒數', order_ack_timeout_s: '委託無回報秒數', max_orders_per_minute: '每分鐘委託上限',
 }
 const stateText = { normal: '正常', exit_only: '只出不進', flatten: '平倉中', halted: '已停止' }

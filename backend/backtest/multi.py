@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -22,6 +22,7 @@ from .service import BacktestError, fetch_kbars
 log = logging.getLogger(__name__)
 
 MAX_DAYS = 130                     # 一次最多回測幾個日曆天（避免一次用掉太多流量）
+MARKET_DATA_READY = time(13, 35)   # 這個時間之後抓的 1 分 K 才有當天完整資料
 Progress = Callable[[str], None]
 
 
@@ -37,10 +38,29 @@ class BarCache:
             self._broker = self._get_broker()
         return self._broker
 
-    def _month(self, code: str, year: int, month: int, today: date) -> Dict[date, List[Bar]]:
+    @staticmethod
+    def _fresh(path: Path, current: bool, today: date, need_today: bool, now: datetime) -> bool:
+        """快取還能不能用。過去的月份抓過就不會再變；當月要看檔案是什麼時候抓的：
+        - 今天收盤後才抓的：今天的資料已經在裡面。
+        - 今天收盤前抓的：裡面只有到昨天，只需要到昨天的話可以用，要今天的就得重抓
+          （以前只看「今天抓過」，凌晨抓的檔案會讓當天盤後的回測少掉當天的 K 棒）。
+        - 盤中 10 分鐘內抓過的不重抓，避免一直用掉流量。"""
+        if not path.exists():
+            return False
+        if not current:
+            return True
+        mtime = datetime.fromtimestamp(path.stat().st_mtime)
+        if mtime.date() != today:
+            return False
+        if mtime.time() >= MARKET_DATA_READY or not need_today:
+            return True
+        return now - mtime < timedelta(minutes=10)
+
+    def _month(self, code: str, year: int, month: int, today: date, need_today: bool = True,
+               now: Optional[datetime] = None) -> Dict[date, List[Bar]]:
         path = self.root / code / f"{year:04d}-{month:02d}.csv"
         current = (year, month) == (today.year, today.month)
-        fresh = path.exists() and (not current or datetime.fromtimestamp(path.stat().st_mtime).date() == today)
+        fresh = self._fresh(path, current, today, need_today, now or datetime.now())
         if not fresh:
             first = date(year, month, 1)
             last = (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1))
@@ -56,7 +76,7 @@ class BarCache:
         out: Dict[date, List[Bar]] = {}
         y, m = start.year, start.month
         while (y, m) <= (end.year, end.month):
-            for d, bars in self._month(code, y, m, today).items():
+            for d, bars in self._month(code, y, m, today, need_today=end >= today).items():
                 if start <= d <= end:
                     out[d] = bars
             y, m = (y + 1, 1) if m == 12 else (y, m + 1)

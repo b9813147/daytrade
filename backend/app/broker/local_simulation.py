@@ -86,6 +86,11 @@ class LocalSimulationBroker(Broker, BrokerListener):
                 next_id = max(next_id, int(broker_id[1:]) + 1)
         self.local.restore_next_order_id(next_id)
 
+    @property
+    def market_data_broker(self) -> Broker:
+        """提供行情的券商連線（給回測下載 1 分 K、選股查收盤量用，不會拿來下單）。"""
+        return self._data_broker
+
     def historical_bars(self, code: str, day: date) -> List[Bar]:
         return self._data_broker.historical_bars(code, day)  # type: ignore[attr-defined]
 

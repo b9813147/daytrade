@@ -241,6 +241,12 @@ class Trader(BrokerListener):
             p = self.book.get(code)
             if p is not None and self.exec.working_exit(code) is None:
                 await self.exec.exit_position(p, Purpose.SIGNAL_EXIT, reason)
+        for code, new_stop in res.stop_moves:
+            p = self.book.get(code)
+            if p is not None and p.stop != new_stop:
+                p.stop = new_stop
+                self._publish_positions()
+                await self.notifier.info(f"{code} 停損移到成本價 {new_stop}（保本）")
         for sig in res.signals:
             await self._handle_signal(sig)
 

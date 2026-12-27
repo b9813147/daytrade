@@ -56,6 +56,11 @@ class Strategy:
         """策略本身的出場條件（停損停利由系統統一處理）。回傳出場原因或 None。"""
         return None
 
+    def adjust_stop(self, position, bar: Bar, ctx: StrategyContext) -> Optional[float]:
+        """收棒後調整持倉停損（例如保本移停）。回傳新的停損價，不調整回傳 None。
+        position 需要有 side、avg_price、stop。新停損只會往有利方向移動，由策略自己保證。"""
+        return None
+
     def state(self, code: str) -> Dict[str, Any]:
         """給前端顯示的內部狀態，例如開盤區間。"""
         return {}

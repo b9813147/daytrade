@@ -96,8 +96,23 @@
             </label>
           </div>
         </div>
+        <div class="strategy">
+          <div class="row">
+            <strong>風控／成本／時間</strong>
+            <button class="btn small" @click="resetEnv">還原</button>
+          </div>
+          <template v-for="(fields, sec) in env" :key="sec">
+            <div class="small muted sec">{{ envSections[sec] }}</div>
+            <div class="params">
+              <label v-for="(v, k) in fields" :key="k" :class="{ changed: String(v) !== String(opt.env[sec][k]) }">
+                <span>{{ envLabels[k] || k }}</span>
+                <input v-model="fields[k]" :inputmode="typeof opt.env[sec][k] === 'number' ? 'decimal' : 'text'" />
+              </label>
+            </div>
+          </template>
+        </div>
         <p class="small muted">
-          風控參數用設定頁目前的值；滑價假設 {{ opt.slippage_ticks }} 檔。這裡改的參數只影響這次回測，不會改到實盤。
+          這裡改的參數只影響回測，不會改到實盤；會記住上次回測用的值，按「還原」回到設定檔／設定頁目前的值。
         </p>
       </div>
       <p v-if="runErr" class="error">{{ runErr }}</p>
@@ -216,12 +231,24 @@ import { api, money, pnlClass } from '../store.js'
 
 const paramLabels = {
   or_start: '開盤區間起點', or_minutes: '開盤區間分鐘', vol_lookback: '量能比較 K 棒數', vol_mult: '量能倍數',
-  stop_pct: '停損 %', reward_risk: '報酬風險比', vwap_exit_buffer_pct: 'VWAP 出場緩衝 %', min_range_ticks: '區間最少檔數',
+  stop_pct: '停損 %', stop_buffer_pct: '區間停損緩衝 %', reward_risk: '報酬風險比',
+  take_profit_pct: '固定停利 %（0 = 用報酬風險比）', min_reward_risk: '最低報酬風險比（0 = 不檢查）',
+  breakeven_trigger_pct: '獲利幾 % 移到保本（0 = 關閉）', vwap_exit_buffer_pct: 'VWAP 出場緩衝 %', min_range_ticks: '區間最少檔數',
   last_entry: '最後進場時間', allow_long: '允許做多', allow_short: '允許做空', max_entries_per_code: '每檔每日進場次數',
+}
+
+const envSections = { risk: '風控', costs: '成本', schedule: '時間' }
+const envLabels = {
+  max_open_positions: '同時持倉檔數', max_trades_per_day: '單日最大交易次數', max_stops_per_code: '同標的單日停損次數',
+  max_daily_loss_pct: '單日最大虧損 %（0 = 不限）', max_consecutive_losses: '連續虧損次數（0 = 不暫停）',
+  pause_minutes: '連續虧損暫停分鐘', min_volume_5m: '近 5 分鐘成交量下限（張）', max_slippage_ticks: '進場最大滑價（檔）',
+  fee_discount: '手續費折扣（6 折填 0.6）', fee_min: '每筆最低手續費', slippage_ticks_backtest: '假設滑價（檔）',
+  trading_start: '最早進場', exit_only: '停止開新倉', flatten_1: '強制出場',
 }
 
 const opt = ref(null)
 const strategies = ref([])
+const env = ref({})
 const form = reactive({ file: '', start: '', end: '', split: '', multiplier: 2000 })
 const source = ref('screened')
 const kinds = ref(['weak', 'top', 'close'])
@@ -275,13 +302,25 @@ function resetParams(s) {
   s.values = { ...s.base }
 }
 
+function resetEnv() {
+  env.value = Object.fromEntries(Object.entries(opt.value.env).map(([sec, f]) => [sec, { ...f }]))
+}
+
+// 上次回測存的值，只取現在還有的欄位
+function pick(base, saved) {
+  return Object.fromEntries(Object.entries(base).map(([k, v]) => [k, saved && k in saved ? saved[k] : v]))
+}
+
 async function load(keepForm = false) {
   try {
     const o = await api('/api/backtest/options')
     opt.value = o
     if (!keepForm) {
       form.multiplier = o.default_multiplier
-      strategies.value = o.strategies.map((s) => ({ ...s, on: s.enabled, base: { ...s.params }, values: { ...s.params } }))
+      const last = o.last || {}
+      strategies.value = o.strategies.map((s) => ({ ...s, on: last.enabled?.[s.name] ?? s.enabled, base: { ...s.params },
+        values: pick(s.params, last.params?.[s.name]) }))
+      env.value = Object.fromEntries(Object.entries(o.env).map(([sec, f]) => [sec, pick(f, last.env?.[sec])]))
       if (!fetchForm.code && o.watchlist.length) fetchForm.code = o.watchlist[0].code
       if (!fetchForm.end) {
         const d = new Date()
@@ -328,16 +367,19 @@ async function run() {
     enabled[s.name] = s.on
     params[s.name] = Object.fromEntries(Object.entries(s.values).filter(([k, v]) => String(v) !== String(s.base[k])))
   }
+  const envBody = Object.fromEntries(Object.entries(env.value).map(([sec, f]) => [sec,
+    Object.fromEntries(Object.entries(f).filter(([k, v]) => String(v) !== String(opt.value.env[sec][k])))]))
   try {
     if (source.value === 'file') {
       result.value = await api('/api/backtest/run', {
         method: 'POST',
         body: { file: form.file, start: form.start || null, end: form.end || null, split: form.split || null,
-          multiplier: Number(form.multiplier) || null, params, enabled },
+          multiplier: Number(form.multiplier) || null, params, enabled, env: envBody },
       })
     } else {
       result.value = await runJob({ source: source.value, start: form.start, end: form.end, split: form.split || null,
-        multiplier: Number(form.multiplier) || null, params, enabled, kinds: kinds.value, volume_filters: volumeFilters.value })
+        multiplier: Number(form.multiplier) || null, params, enabled, env: envBody, kinds: kinds.value,
+        volume_filters: volumeFilters.value })
     }
     part.value = 'all'
     showAll.value = false
@@ -435,6 +477,7 @@ onBeforeUnmount(() => clearInterval(tick))
 .strategy { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 4px; }
 .params { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .params label.changed span { color: var(--warn); }
+.sec { margin-top: 12px; }
 .params input, .params select { padding: 8px 10px; }
 .form label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 14px; }
 .check input { width: auto; }

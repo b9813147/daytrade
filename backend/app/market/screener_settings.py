@@ -11,7 +11,7 @@ from ..config import ScreenerConfig
 
 # (欄位, 說明, 分組, 單位)：單位 pct = 存成小數、畫面顯示 %；lots = 張；twd = 元；days = 天；x = 倍；n = 項／檔
 FIELDS: List[tuple] = [
-    ("target_count", "每種最多列出幾檔", "共用", "n"),
+    ("target_count", "每種最多列出幾檔（收黑上漲型另外設）", "共用", "n"),
     ("min_trade_value_twd", "近 5 日平均成交值至少", "共用", "twd"),
     ("min_avg_amplitude_pct", "近期平均振幅至少（0 = 不篩）", "共用", "pct"),
     ("amplitude_days", "振幅計算天數", "共用", "days"),
@@ -34,6 +34,12 @@ FIELDS: List[tuple] = [
     ("min_closing_volume_ratio", "13:30 收盤量占全天至少（0 = 不檢查）", "量能／尾盤爆量型", "pct"),
     ("closing_auction_min_gain_pct", "收盤那一盤拉抬至少（0 = 不檢查）", "量能／尾盤爆量型", "pct"),
     ("close_require_trust_buy", "當天投信要買超", "量能／尾盤爆量型", "bool"),
+    ("black_shadow_min_pct", "上影線（最高比收盤高）至少", "收黑上漲型", "pct"),
+    ("black_shadow_max_pct", "上影線（最高比收盤高）最多", "收黑上漲型", "pct"),
+    ("black_volume_ratio_min", "當天量至少是前一天的幾倍", "收黑上漲型", "x"),
+    ("black_volume_ratio_max", "當天量最多是前一天的幾倍", "收黑上漲型", "x"),
+    ("black_min_volume_lots", "當天成交量大於", "收黑上漲型", "lots"),
+    ("black_target_count", "最多列出幾檔，依成交量排序（0 = 不限）", "收黑上漲型", "n"),
     ("rank_liquidity_weight", "流動性權重", "每日排行", "pct"),
     ("rank_volatility_weight", "振幅權重", "每日排行", "pct"),
     ("rank_momentum_weight", "漲跌幅權重", "每日排行", "pct"),
@@ -76,6 +82,14 @@ def validate(changes: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"「{labels[k]}」要在 1～60 天")
         out[k] = val
     return out
+
+
+def check_ranges(cfg: ScreenerConfig) -> None:
+    """下限不能大於上限（單獨改一個欄位時 validate 看不出來）。有問題丟 ValueError。"""
+    for lo, hi, name in (("black_shadow_min_pct", "black_shadow_max_pct", "上影線"),
+                         ("black_volume_ratio_min", "black_volume_ratio_max", "量比")):
+        if getattr(cfg, lo) > getattr(cfg, hi):
+            raise ValueError(f"收黑上漲型的{name}：下限不能大於上限")
 
 
 def describe(base: ScreenerConfig, saved: Dict[str, Any] | None) -> Dict[str, Any]:

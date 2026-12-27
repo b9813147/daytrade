@@ -151,6 +151,13 @@ class ScreenerConfig:
     min_closing_volume_ratio: float = 0.05       # 尾盤爆量：13:30 收盤量 > 全天的這個比例
     closing_auction_min_gain_pct: float = 0.01   # 尾盤爆量型：收盤那一盤拉抬 > 這個比例
     close_require_trust_buy: bool = True         # 尾盤爆量型：投信買超
+    # 收黑上漲型：開高走低收黑，但仍比昨收高（條件由使用者提供）
+    black_shadow_min_pct: float = 0.01           # 上影線 =（最高 - 收盤）/ 收盤，下限
+    black_shadow_max_pct: float = 0.02           # 上限
+    black_volume_ratio_min: float = 0.8          # 當天量 / 前一天量，下限
+    black_volume_ratio_max: float = 1.3          # 上限
+    black_min_volume_lots: int = 2000            # 當天成交量要「大於」幾張
+    black_target_count: int = 0                  # 最多列出幾檔（依成交量排序）；0 = 不限
     # 每日排行的權重（三個加起來建議 = 1）
     rank_liquidity_weight: float = 0.3
     rank_volatility_weight: float = 0.3

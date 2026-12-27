@@ -117,3 +117,11 @@ class Broker(ABC):
     @property
     def is_simulation(self) -> bool:
         return True
+
+
+def shioaji_data_broker(broker: "Broker") -> Optional["Broker"]:
+    """可以查 Shioaji 行情資料（1 分 K 等）的連線。本機模擬委託時用它包著的行情連線；都不是就回傳 None。"""
+    if getattr(broker, "name", "") == "shioaji":
+        return broker
+    md = getattr(broker, "market_data_broker", None)
+    return md if getattr(md, "name", "") == "shioaji" else None

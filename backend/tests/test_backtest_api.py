@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import date, timedelta
 
 from fastapi.testclient import TestClient
 
@@ -12,12 +12,12 @@ from backtest.engine import BacktestEngine, split_result
 from .conftest import DAY, at, bar
 
 
-def make_day(code, day, trend_up=True):
-    """09:00-09:14 盤整，09:15 帶量突破，之後一路走。"""
+def make_day(code, day, trend_up=True, base=500.0):
+    """09:00-09:14 盤整，09:15 帶量突破，之後一路走。base = 開盤價（隔天要接前一天收盤，才不會超過漲跌停）。"""
     bars = []
     for m in range(15):
-        bars.append(bar(code, 9, m, 500, 502, 498, 500, 10, day=day))
-    price = 500.0
+        bars.append(bar(code, 9, m, base, base + 2, base - 2, base, 10, day=day))
+    price = base
     for m in range(15, 260):
         h, mm = 9 + (m // 60), m % 60
         step = 1.0 if trend_up else -1.0
@@ -30,7 +30,8 @@ def make_day(code, day, trend_up=True):
 
 def test_backtest_trend_day_hits_target_and_costs_counted(settings):
     specs = {"AAAR1": ContractSpec("AAAR1", multiplier=100)}
-    days = {DAY: make_day("AAAR1", DAY), DAY + timedelta(days=1): make_day("AAAR1", DAY + timedelta(days=1), False)}
+    d1 = make_day("AAAR1", DAY)
+    days = {DAY: d1, DAY + timedelta(days=1): make_day("AAAR1", DAY + timedelta(days=1), False, base=d1[-1].close)}
     res = BacktestEngine(settings, specs).run(days)
     assert len(res.trades) == 2
     long, short = res.trades
@@ -116,7 +117,7 @@ def test_backtest_page_api(settings, store):
     h = {"Authorization": "Bearer secret-token"}
     assert client.get("/api/backtest/options").status_code == 401
     day2 = DAY + timedelta(days=1)
-    _write_bars(settings.data_path / "bars" / "AAAR1-test.csv", [make_day("AAAR1", DAY), make_day("AAAR1", day2, False)])
+    _write_bars(settings.data_path / "bars" / "AAAR1-test.csv", [d1 := make_day("AAAR1", DAY), make_day("AAAR1", day2, False, base=d1[-1].close)])
 
     opt = client.get("/api/backtest/options", headers=h).json()
     assert opt["files"][0]["name"] == "AAAR1-test.csv" and opt["files"][0]["trading_days"] == 2
@@ -259,3 +260,142 @@ def test_prepare_screened_builds_daily_bars(tmp_path):
     import pytest as _pt
     with _pt.raises(Exception):
         multi.prepare("watchlist", d1, d1 + timedelta(days=400), FakeCache(), codes=["1111"])
+
+
+def test_bar_cache_refetches_file_written_before_close(tmp_path):
+    import os
+    from datetime import datetime
+    from backtest.multi import BarCache
+    f = tmp_path / "x.csv"
+    f.write_text("")
+    today = date(2026, 12, 24)
+
+    def written(h, m):
+        ts = datetime(2026, 12, 24, h, m).timestamp()
+        os.utime(f, (ts, ts))
+
+    late = datetime(2026, 12, 24, 20, 47)
+    written(0, 38)                                              # 凌晨抓的，沒有今天的 K 棒
+    assert not BarCache._fresh(f, True, today, need_today=True, now=late)
+    assert BarCache._fresh(f, True, today, need_today=False, now=late)   # 只需要到昨天：可以用
+    written(14, 0)                                              # 收盤後抓的
+    assert BarCache._fresh(f, True, today, need_today=True, now=late)
+    written(10, 0)                                              # 盤中 10 分鐘內抓過不重抓
+    assert BarCache._fresh(f, True, today, need_today=True, now=datetime(2026, 12, 24, 10, 5))
+    assert not BarCache._fresh(f, True, today, need_today=True, now=datetime(2026, 12, 24, 10, 30))
+    assert BarCache._fresh(f, False, today, need_today=True, now=late)   # 過去的月份不重抓
+
+
+def test_backtest_env_overrides_only_affect_copy(settings):
+    import pytest
+    from backtest import service
+    cfg = service.apply_params(settings, {}, None, {"risk": {"max_open_positions": "20", "max_daily_loss_pct": "0"},
+                                                    "costs": {"fee_discount": "0.6"},
+                                                    "schedule": {"exit_only": "11:00", "flatten_1": "11:00"}})
+    assert cfg.risk.max_open_positions == 20 and cfg.risk.max_daily_loss_pct == 0.0
+    assert cfg.costs.fee_discount == 0.6 and cfg.schedule.flatten_1 == "11:00"
+    assert settings.risk.max_open_positions == 3 and settings.schedule.flatten_1 == "13:15"   # 原設定沒被改
+    for bad in ({"risk": {"max_open_positions": 0}}, {"risk": {"max_stops_per_code": -1}},
+                {"risk": {"max_qty_per_order": 5}}, {"schedule": {"flatten_1": "13:40"}},
+                {"schedule": {"exit_only": "13:20"}}, {"oops": {}}):
+        with pytest.raises(service.BacktestError):
+            service.apply_params(settings, {}, None, bad)
+
+
+def test_backtest_page_remembers_last_values(settings, store):
+    client, trader = _client(settings, store)
+    h = {"Authorization": "Bearer secret-token"}
+    _write_bars(settings.data_path / "bars" / "AAAR1-test.csv", [make_day("AAAR1", DAY)])
+    opt = client.get("/api/backtest/options", headers=h).json()
+    assert opt["env"]["risk"]["max_open_positions"] == 3 and opt["last"] == {}
+    body = {"file": "AAAR1-test.csv", "params": {"orb_vwap": {"take_profit_pct": "5"}},
+            "env": {"costs": {"fee_discount": "0.6"}}}
+    assert client.post("/api/backtest/run", json=body, headers=h).status_code == 200
+    last = client.get("/api/backtest/options", headers=h).json()["last"]
+    assert last["params"]["orb_vwap"]["take_profit_pct"] == "5" and last["env"]["costs"]["fee_discount"] == "0.6"
+    bad = {"file": "AAAR1-test.csv", "env": {"risk": {"max_open_positions": 0}}}
+    assert client.post("/api/backtest/run", json=bad, headers=h).status_code == 400
+
+
+def test_backtest_can_fetch_through_local_simulation():
+    from app.broker.base import shioaji_data_broker
+
+    class Shioaji:
+        name = "shioaji"
+
+    class LocalSim:
+        name = "local-sim"
+        market_data_broker = Shioaji()
+
+    class Replay:
+        name = "sim"
+
+    s = Shioaji()
+    assert shioaji_data_broker(s) is s
+    assert shioaji_data_broker(LocalSim()) is LocalSim.market_data_broker     # 本機模擬委託：用它的行情連線
+    assert shioaji_data_broker(Replay()) is None                             # 重播模式：不能下載
+
+
+def _black_history(**kw):
+    """1111 預設五項都符合：昨收 100、開 103、高 103、收 101.5（上影 1.48%）、量 3000 張（前一天的 1 倍）。"""
+    from datetime import date as D
+    from app.market.screener import DayBar
+    x = {"o": 103.0, "h": 103.0, "l": 100.5, "c": 101.5, "v": 3e6, "ref": 100.0, "pv": 3e6, "pday": D(2026, 12, 23), **kw}
+    return {"1111": [DayBar(x["pday"], 100, 101, 99, 100, x["pv"], 1e8),
+                     DayBar(D(2026, 12, 24), x["o"], x["h"], x["l"], x["c"], x["v"], 1e8, reference=x["ref"])],
+            "9999": [DayBar(D(2026, 12, d), 50, 51, 49, 50, 1e6, 1e7) for d in (23, 24)]}
+
+
+def test_screener_black_kind_rules():
+    from datetime import date as D
+    from app.config import ScreenerConfig
+    from app.market import screener as ss
+    cfg = ScreenerConfig()
+
+    def picks(conf=cfg, eligible=None, **kw):
+        return [r.symbol for r in ss.rank(_black_history(**kw), {}, eligible, conf, "black", volume_filters=True)]
+    assert picks() == ["1111"]
+    assert picks(eligible={"9999"}) == []                      # 不能當沖
+    assert picks(o=101.5) == [] and picks(o=101.0) == []       # 平盤 K、紅 K
+    assert picks(ref=101.5) == []                              # 沒有比昨收高
+    assert picks(ref=None) == ["1111"]                         # 沒有參考價就用前一天收盤 100
+    assert picks(c=100.0, h=101.0, o=100.5, ref=99.0) == ["1111"]     # 上影剛好 1%
+    assert picks(c=100.0, h=102.0, o=100.5, ref=99.0) == ["1111"]     # 剛好 2%
+    assert picks(c=100.0, h=102.1, o=100.5, ref=99.0) == []
+    assert picks(c=100.0, h=100.9, o=100.5, ref=99.0) == []
+    assert picks(v=2.4e6) == ["1111"] and picks(v=3.9e6) == ["1111"]  # 量比 0.8、1.3
+    assert picks(v=2.3e6) == [] and picks(v=4.0e6) == []
+    assert picks(v=2e6, pv=2e6) == []                          # 要「大於」2,000 張
+    assert picks(pday=D(2026, 12, 22)) == []                   # 前一個交易日沒交易，量比沒有意義
+    assert picks(c=101.5, h=105.0) == [] and picks(ScreenerConfig(black_shadow_max_pct=0.04), h=105.0) == ["1111"]
+
+
+def test_screener_black_sorted_by_volume_and_limit():
+    from app.config import ScreenerConfig
+    from app.market import screener as ss
+    hist = {str(1000 + i): _black_history(v=3e6 + i * 1e4)["1111"] for i in range(15)}
+    got = [r.symbol for r in ss.rank(hist, {}, None, ScreenerConfig(), "black")]
+    assert len(got) == 15 and got[0] == "1014"                 # 不受「每種最多 10 檔」限制，量大的在前
+    assert len(ss.rank(hist, {}, None, ScreenerConfig(black_target_count=3), "black")) == 3
+
+
+def test_twse_reference_price():
+    from app.market.screener import _parse_quotes
+    f = ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌(+/-)", "漲跌價差"]
+
+    def row(code, sign, diff):
+        return [code, "x", "1,000", "1", "10,000", "100", "100", "100", "100.00", sign, diff]
+    q = _parse_quotes({"tables": [{"title": "每日收盤行情", "fields": f, "data": [
+        row("1111", "<p style= color:red>+</p>", "2.50"), row("2222", "<p style= color:green>-</p>", "1.00"),
+        row("3333", "<p> </p>", "0.00"), row("4444", "<p>X</p>", "0.00")]}]})
+    assert [q[c][1].reference for c in ("1111", "2222", "3333", "4444")] == [97.5, 101.0, 100.0, None]
+
+
+def test_screener_black_config_and_kind_exposed(settings, store):
+    client, _ = _client(settings, store)
+    h = {"Authorization": "Bearer secret-token"}
+    assert client.get("/api/backtest/options", headers=h).json()["screener_kinds"]["black"] == "收黑上漲型"
+    put = lambda v: client.put("/api/screener/config", json={"values": v}, headers=h)
+    assert put({"black_shadow_min_pct": 0.03}).status_code == 400      # 下限 3% > 上限 2%
+    assert store.get_setting("screener") in (None, {})                 # 沒通過就不能存
+    assert put({"black_shadow_min_pct": 0.03, "black_shadow_max_pct": 0.05}).status_code == 200

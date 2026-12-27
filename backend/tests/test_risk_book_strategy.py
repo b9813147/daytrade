@@ -138,3 +138,73 @@ def test_orb_vwap_short_needs_below_vwap():
     assert s.on_bar(bar("A", 9, 2, 498, 498, 495, 496, 40), Ctx(495.0), False) is None   # 收在 VWAP 之上
     sig = s.on_bar(bar("A", 9, 3, 496, 496, 493, 494, 40), Ctx(497.0), False)
     assert sig.side is Side.SHORT and sig.stop > sig.price > sig.target
+
+
+def test_zero_turns_off_daily_loss_and_consecutive_pause():
+    r = rm(max_daily_loss_pct=0, max_consecutive_losses=0)
+    assert not r.update_pnl(0, 0, at(9, 30))                   # 0 不會一開盤就停止
+    assert not r.update_pnl(-900_000, 0, at(10, 0))
+    for m in range(5):
+        r.on_trade_closed(f"C{m}", -100, False, at(10, m))
+    assert r.check_entry(ctx(now=at(10, 10))).ok               # 不會因連虧暫停
+    # 0 = 關閉：盤後可以設，盤中不行（等於放寬）
+    r2 = rm()
+    assert r2.check_param_change("max_daily_loss_pct", 0, intraday=False) is None
+    assert "保守" in r2.check_param_change("max_daily_loss_pct", 0, intraday=True)
+    assert "保守" in r2.check_param_change("max_consecutive_losses", 0, intraday=True)
+    assert "大於 0" in r2.check_param_change("max_trades_per_day", 0, intraday=False)
+    r3 = rm(max_daily_loss_pct=0)
+    assert r3.check_param_change("max_daily_loss_pct", 2.0, intraday=True) is None   # 從關閉改成有上限 = 更保守
+
+
+class SpecCtx(Ctx):
+    def __init__(self, vwap, limit_up=0.0, limit_down=0.0):
+        super().__init__(vwap)
+        self._spec = spec("A")
+        self._spec.limit_up, self._spec.limit_down = limit_up, limit_down
+
+    def spec(self, code):
+        return self._spec
+
+
+def _short_signal(params, c):
+    s = OrbVwapStrategy({"or_minutes": 2, "vol_lookback": 2, **params})
+    for m in range(2):
+        s.on_bar(bar("A", 9, m, 100, 102, 99, 100, 10), c, False)
+    return s, s.on_bar(bar("A", 9, 2, 99, 99, 97, 98, 40), c, False)
+
+
+def test_orb_vwap_stocksell_style_stop_and_fixed_target():
+    # 結構停損 = 區間高點 102 × 1.03 = 105.06；百分比停損 98 × 1.03 = 100.94 → 取近的 100.94
+    _, sig = _short_signal({"stop_pct": 3, "stop_buffer_pct": 3, "take_profit_pct": 5}, SpecCtx(99.0))
+    assert sig.stop == 100.5 or sig.stop == 101.0              # 對齊跳動（100 以上 0.5 一檔）
+    assert sig.target == 93.1                                  # 98 × 0.95
+    # 沒有緩衝時是原本的行為：停損 = min(100.94, 102)
+    _, sig0 = _short_signal({"stop_pct": 3}, SpecCtx(99.0))
+    assert sig0.stop == round(sig0.stop, 2) and sig0.stop <= 101.0
+
+
+def test_orb_vwap_target_capped_at_limit_and_rr_filter():
+    c = SpecCtx(99.0, limit_up=110.0, limit_down=95.0)
+    _, sig = _short_signal({"stop_pct": 3, "take_profit_pct": 5}, c)
+    assert sig.target == 95.1                                  # 跌停 95 再上一檔
+    _, none = _short_signal({"stop_pct": 3, "take_profit_pct": 5, "min_reward_risk": 1.5}, c)
+    assert none is None                                        # (98-95.1)/(~2.9) < 1.5，不進場
+    _, flat = _short_signal({}, SpecCtx(99.0, limit_up=110.0, limit_down=98.0))
+    assert flat is None                                        # 停利上限在進場價之上，沒有獲利空間
+
+
+class _P:
+    def __init__(self, side, avg_price, stop):
+        self.side, self.avg_price, self.stop = side, avg_price, stop
+
+
+def test_orb_vwap_breakeven_stop():
+    s = OrbVwapStrategy({"breakeven_trigger_pct": 3})
+    p = _P(Side.SHORT, 100.0, 103.0)
+    assert s.adjust_stop(p, bar("A", 9, 30, 98, 98, 97.5, 97.5, 10), Ctx(99)) is None   # 賺 2.5%
+    assert s.adjust_stop(p, bar("A", 9, 31, 97.5, 97.5, 96.9, 97.0, 10), Ctx(99)) == 100.0
+    p.stop = 100.0
+    assert s.adjust_stop(p, bar("A", 9, 32, 97, 97, 95, 95.0, 10), Ctx(99)) is None     # 已經保本，不再動
+    assert OrbVwapStrategy().adjust_stop(_P(Side.LONG, 100.0, 99.0),
+                                         bar("A", 9, 33, 110, 110, 110, 110, 10), Ctx(99)) is None  # 預設關閉

@@ -29,6 +29,7 @@ def build_strategies(configs: List[StrategyConfig]) -> List[Strategy]:
 class BarResult:
     signals: List[Signal] = field(default_factory=list)
     exits: List[Tuple[str, str]] = field(default_factory=list)      # (code, 出場原因)
+    stop_moves: List[Tuple[str, float]] = field(default_factory=list)  # (code, 新停損價)
 
 
 class StrategyEngine:
@@ -60,6 +61,9 @@ class StrategyEngine:
                 reason = s.exit_reason(position, bar, ctx)
                 if reason:
                     res.exits.append((bar.code, reason))
+                new_stop = s.adjust_stop(position, bar, ctx)
+                if new_stop is not None:
+                    res.stop_moves.append((bar.code, new_stop))
         return res
 
     def signal_result(self, signal: Signal, accepted: bool) -> None:

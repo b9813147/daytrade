@@ -15,7 +15,7 @@ from ..config import ROOT
 from ..core.metrics import summarize
 from ..scheduler.session import Phase
 from ..trader import Trader
-from . import backtest_routes, watchlist_routes
+from . import backtest_routes, journal_routes, watchlist_routes
 from .auth import Auth
 
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -205,6 +205,7 @@ def create_app(trader: Trader, auth: Auth, cors_origins=()) -> FastAPI:
 
     backtest_routes.register(app, trader, guard)
     watchlist_routes.register(app, trader, guard)
+    journal_routes.register(app, trader, guard)
 
     # ---- 即時推播 ----
     @app.websocket("/ws")

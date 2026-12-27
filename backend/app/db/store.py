@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS settings_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, old_value TEXT, new_value TEXT, ts TEXT
 );
+CREATE TABLE IF NOT EXISTS journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT, code TEXT, name TEXT, kind TEXT, side TEXT,
+    qty INTEGER, multiplier INTEGER, entry_ts TEXT, entry_price REAL, reason TEXT, note TEXT, stop REAL,
+    exit_ts TEXT, exit_price REAL, exit_reason TEXT, gross REAL, costs REAL, net REAL
+);
 CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(trade_date);
 CREATE INDEX IF NOT EXISTS idx_fills_date ON fills(trade_date);
 CREATE INDEX IF NOT EXISTS idx_signals_date ON signals(trade_date);
@@ -113,6 +118,30 @@ class Store:
             self._conn.backup(tmp)
             tmp.close()
         return dest
+
+    # ---- 模擬當沖日誌（跟自動交易的 trades 分開，沒有刪除或改價的方法）----
+    def journal_insert(self, t: Dict[str, Any]) -> int:
+        cols = ("trade_date", "code", "name", "kind", "side", "qty", "multiplier", "entry_ts", "entry_price",
+                "reason", "note", "stop")
+        cur = self._exec(f"INSERT INTO journal ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                         [t[c] for c in cols])
+        return int(cur.lastrowid)
+
+    def journal_close(self, trade_id: int, ts: datetime, price: float, why: str, gross: float, costs: float,
+                      net: float) -> None:
+        self._exec("UPDATE journal SET exit_ts=?, exit_price=?, exit_reason=?, gross=?, costs=?, net=? "
+                   "WHERE id=? AND exit_ts IS NULL", (ts, price, why, gross, costs, net, trade_id))
+
+    def journal_get(self, trade_id: int) -> Optional[Dict[str, Any]]:
+        rows = self._rows("SELECT * FROM journal WHERE id=?", (trade_id,))
+        return rows[0] if rows else None
+
+    def journal_open(self) -> List[Dict[str, Any]]:
+        return self._rows("SELECT * FROM journal WHERE exit_ts IS NULL ORDER BY id")
+
+    def journal_closed(self, limit: Optional[int]) -> List[Dict[str, Any]]:
+        return self._rows("SELECT * FROM journal WHERE exit_ts IS NOT NULL ORDER BY entry_ts DESC, id DESC LIMIT ?",
+                          (-1 if limit is None else limit,))
 
     # ---- 合約 / 清單 / K 線 ----
     def upsert_contract(self, spec: Dict[str, Any], now: datetime) -> None:

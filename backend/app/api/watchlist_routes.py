@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
+from ..broker.base import shioaji_data_broker
 from ..market import screener, screener_settings
 from ..market.picker import TWSE_DAYTRADE, Picker, rank
 from ..trader import Trader
@@ -65,7 +66,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         applied = trader.set_watchlist(items)
         return {**trader.watchlist_state(), "applied": applied}
 
-    # ---- 做空選股（stocksell 的三種類型，背景執行）----
+    # ---- 做空選股（stocksell 的三種類型＋收黑上漲型，背景執行）----
     screener.set_cache_dir(trader.settings.data_path / "screener")
     jobs: Dict[str, Dict[str, Any]] = {}
     lock = threading.Lock()
@@ -82,6 +83,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         saved = {} if body.reset else dict(trader.store.get_setting(screener_settings.KEY) or {})
         try:
             saved.update(screener_settings.validate(body.values))
+            screener_settings.check_ranges(screener_settings.effective(trader.settings.screener, saved))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         trader.store.set_setting(screener_settings.KEY, saved, trader.clock.now())
@@ -95,8 +97,8 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         temp = []
 
         def get_broker():                       # 尾盤爆量要查 1 分 K：用主程式的連線，沒有就臨時登入
-            b = trader.broker
-            if getattr(b, "name", "") != "shioaji":
+            b = shioaji_data_broker(trader.broker)
+            if b is None:
                 raise RuntimeError("目前沒有連 Shioaji，查不到收盤量")
             if b.api is not None:
                 return b
