@@ -9,6 +9,7 @@
       </div>
     </div>
     <p v-if="wlError" class="error">{{ wlError }}</p>
+    <p v-if="wlMsg" class="small ok" role="status">{{ wlMsg }}</p>
 
     <!-- ===== 做空選股 ===== -->
     <template v-if="tab === 'screen'">
@@ -41,10 +42,16 @@
       </div>
 
       <div v-for="(msg, k) in job?.errors || {}" :key="k" class="error">{{ KINDS[k] }}：{{ msg }}</div>
+      <button v-if="withPicks.length > 1" class="btn primary wide all" :disabled="bulk || !missing(allPicks).length" @click="addAll(allPicks)">
+        {{ missing(allPicks).length ? `全部類型一次加入（${missing(allPicks).length} 檔）` : '✓ 全部類型都已加入' }}
+      </button>
       <template v-for="r in job?.results || []" :key="r.kind">
-        <h2>{{ r.kind_label }}（{{ r.picks.length }} 檔）
-          <span class="small muted">資料日 {{ r.as_of }}<template v-if="r.trade_date">・給 {{ r.trade_date }} 做空</template></span>
-        </h2>
+        <div class="row head">
+          <h2>{{ r.kind_label }}（{{ r.picks.length }} 檔）
+            <span class="small muted">資料日 {{ r.as_of }}<template v-if="r.trade_date">・給 {{ r.trade_date }} 做空</template></span>
+          </h2>
+          <AddAllButton :list="picksOf(r)" />
+        </div>
         <div class="card list">
           <div v-for="p in r.picks" :key="p.symbol" class="pick">
             <div class="row">
@@ -114,7 +121,10 @@
         <button class="btn primary wide" :disabled="ranking" @click="loadRank(false)">{{ ranking ? '載入中…' : '產生排行' }}</button>
       </div>
       <template v-if="rankData">
-        <h2>前 {{ rankData.items.length }} 名 <span class="small muted">資料日 {{ rankData.data_date }}・共 {{ rankData.total }} 檔</span></h2>
+        <div class="row head">
+          <h2>前 {{ rankData.items.length }} 名 <span class="small muted">資料日 {{ rankData.data_date }}・共 {{ rankData.total }} 檔</span></h2>
+          <AddAllButton :list="rankData.items" />
+        </div>
         <p v-for="e in rankData.errors" :key="e" class="error">{{ e }}</p>
         <div class="card list">
           <div v-for="(c, i) in rankData.items" :key="c.code" class="item">
@@ -198,6 +208,9 @@ const capital = ref(Infinity)
 // ---- 監控清單（點一下加入／移除）----
 const items = ref([])
 const wlError = ref('')
+const wlMsg = ref('')
+const maxItems = ref(30)
+const bulk = ref(false)
 const busyCode = ref('')
 const codes = computed(() => new Set(items.value.map((i) => i.code)))
 
@@ -205,15 +218,52 @@ async function loadWatchlist() {
   try {
     const w = await api('/api/watchlist')
     items.value = w.items
+    maxItems.value = w.max || 30
     capital.value = w.capital || Infinity
   } catch (e) { wlError.value = e.message }
 }
 async function toggle(code, name) {
   busyCode.value = code
   wlError.value = ''
+  wlMsg.value = ''
   const next = codes.value.has(code) ? items.value.filter((i) => i.code !== code) : [...items.value, { code, note: name || '' }]
   try { items.value = (await api('/api/watchlist', { method: 'PUT', body: { items: next } })).items } catch (e) { wlError.value = e.message } finally { busyCode.value = '' }
 }
+
+// 一次全部加入：已經在清單裡的略過；超過上限就依序加到滿，並說明有幾檔沒加
+const missing = (list) => {
+  const seen = new Set(codes.value)
+  return list.filter((x) => !seen.has(x.code) && seen.add(x.code))
+}
+async function addAll(list) {
+  bulk.value = true
+  wlError.value = ''
+  wlMsg.value = ''
+  try {
+    items.value = (await api('/api/watchlist')).items          // 先拿最新清單，避免蓋掉別台裝置的修改
+    const todo = missing(list)
+    const add = todo.slice(0, Math.max(0, maxItems.value - items.value.length))
+    if (add.length) {
+      const next = [...items.value, ...add.map((x) => ({ code: x.code, note: x.name || '' }))]
+      items.value = (await api('/api/watchlist', { method: 'PUT', body: { items: next } })).items
+      wlMsg.value = `已加入 ${add.length} 檔，監控清單共 ${items.value.length} 檔`
+    }
+    if (add.length < todo.length) wlError.value = `監控清單最多 ${maxItems.value} 檔，還有 ${todo.length - add.length} 檔沒有加入`
+  } catch (e) { wlError.value = e.message } finally { bulk.value = false }
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+const AddAllButton = defineComponent({
+  props: { list: Array },
+  setup(props) {
+    return () => {
+      if (!props.list.length) return null
+      const n = missing(props.list).length
+      return h('button', { class: ['btn', 'small', n ? '' : 'added'], disabled: bulk.value || !n, onClick: () => addAll(props.list) },
+        n ? `全部加入（${n}）` : '✓ 都已加入')
+    }
+  },
+})
 
 const AddButton = defineComponent({
   props: { code: String, name: String },
@@ -221,7 +271,7 @@ const AddButton = defineComponent({
     return () => {
       const on = codes.value.has(props.code)
       return h('button', {
-        class: ['btn', 'small', on ? 'added' : 'primary'], disabled: busyCode.value === props.code,
+        class: ['btn', 'small', on ? 'added' : 'primary'], disabled: bulk.value || busyCode.value === props.code,
         onClick: () => toggle(props.code, props.name),
       }, on ? '✓ 已加入' : '＋ 加入')
     }
@@ -236,6 +286,9 @@ const day = ref('')
 const running = ref(false)
 const elapsed = ref(0)
 const job = ref(null)
+const picksOf = (r) => r.picks.map((p) => ({ code: p.symbol, name: p.name }))
+const withPicks = computed(() => (job.value?.results || []).filter((r) => r.picks.length))
+const allPicks = computed(() => withPicks.value.flatMap(picksOf))
 const screenError = ref('')
 let poll, tick
 
@@ -285,6 +338,10 @@ onBeforeUnmount(stop)
 
 <style scoped>
 .back { padding: 6px 0; }
+.head { margin-top: 22px; }
+.head h2 { margin: 0 0 10px; }
+.head > button { flex-shrink: 0; margin-bottom: 10px; }
+.all { margin-top: 14px; }
 .seg { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .seg button { background: none; border: none; color: var(--muted); padding: 7px 12px; font-size: 14px; }
 .seg button.on { background: #1a2027; color: var(--text); font-weight: 600; }

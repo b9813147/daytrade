@@ -399,3 +399,13 @@ def test_screener_black_config_and_kind_exposed(settings, store):
     assert put({"black_shadow_min_pct": 0.03}).status_code == 400      # 下限 3% > 上限 2%
     assert store.get_setting("screener") in (None, {})                 # 沒通過就不能存
     assert put({"black_shadow_min_pct": 0.03, "black_shadow_max_pct": 0.05}).status_code == 200
+
+
+def test_watchlist_exposes_limit(settings, store):
+    client, _ = _client(settings, store)
+    h = {"Authorization": "Bearer secret-token"}
+    assert client.get("/api/watchlist", headers=h).json()["max"] == 30
+    items = [{"code": str(1000 + i)} for i in range(31)]
+    assert client.put("/api/watchlist", json={"items": items}, headers=h).status_code == 400
+    r = client.put("/api/watchlist", json={"items": items[:30]}, headers=h)
+    assert r.status_code == 200 and len(r.json()["items"]) == 30 and r.json()["max"] == 30

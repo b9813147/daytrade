@@ -47,7 +47,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
 
     @app.get("/api/watchlist", dependencies=[guard])
     def get_watchlist():
-        return trader.watchlist_state()
+        return {**trader.watchlist_state(), "max": MAX_ITEMS}
 
     @app.put("/api/watchlist", dependencies=[guard])
     def put_watchlist(body: WatchBody):
@@ -64,7 +64,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
             seen.add(code)
             items.append({"code": code, "note": (e.note or names.get(code, "")).strip()[:40]})
         applied = trader.set_watchlist(items)
-        return {**trader.watchlist_state(), "applied": applied}
+        return {**trader.watchlist_state(), "max": MAX_ITEMS, "applied": applied}
 
     # ---- 做空選股（stocksell 的三種類型＋收黑上漲型，背景執行）----
     screener.set_cache_dir(trader.settings.data_path / "screener")

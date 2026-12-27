@@ -1,13 +1,21 @@
 <template>
   <div class="page">
     <div class="row">
-      <h2>監控清單</h2>
-      <router-link to="/picker" class="btn primary small">＋ 選股</router-link>
+      <h2>監控清單<span v-if="rows.length" class="small">（{{ rows.length }} 檔）</span></h2>
+      <div class="actions">
+        <button v-if="rows.length" class="btn small" :disabled="saving" @click="askClear">全部刪除</button>
+        <router-link to="/picker" class="btn primary small">＋ 選股</router-link>
+      </div>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
     <p v-if="wl?.pending" class="small warn-note">
       清單已修改，<strong>下一個交易日生效</strong>；今天仍監控：{{ wl.active.join('、') || '無' }}
     </p>
+
+    <div v-if="removed.length && !rows.length" class="card row" role="status">
+      <span class="small">已刪除 {{ removed.length }} 檔</span>
+      <button class="btn small" :disabled="saving" @click="undo">復原</button>
+    </div>
 
     <div class="card list">
       <div v-for="s in rows" :key="s.code" class="item">
@@ -31,11 +39,16 @@
     <p class="small muted">
       一律整張（1000 股）下單。收盤後到隔天 07:30 前修改會直接套用；盤中修改從下一個交易日開始生效。
     </p>
+
+    <ConfirmDialog :open="confirming" title="刪除全部監控股票" danger confirm-text="全部刪除" :busy="saving" :error="error"
+                   :message="`會移除清單裡的 ${rows.length} 檔股票。清單是空的時候，自動交易模擬不會運作。`"
+                   @cancel="confirming = false" @confirm="clearAll" />
   </div>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { api, state } from '../store.js'
 
 const live = ref([])
@@ -84,6 +97,22 @@ function remove(code) {
   save((wl.value?.items || []).filter((i) => i.code !== code))
 }
 
+// ---- 全部刪除（可以復原，離開這頁就不能了）----
+const confirming = ref(false)
+const removed = ref([])
+function askClear() { error.value = ''; confirming.value = true }
+async function clearAll() {
+  const before = [...(wl.value?.items || [])]
+  await save([])
+  if (error.value) return
+  removed.value = before
+  confirming.value = false
+}
+async function undo() {
+  await save(removed.value)
+  if (!error.value) removed.value = []
+}
+
 let timer
 onMounted(() => { load(); timer = setInterval(load, 5000) })
 onBeforeUnmount(() => clearInterval(timer))
@@ -93,6 +122,7 @@ onBeforeUnmount(() => clearInterval(timer))
 .item { display: grid !important; grid-template-columns: 1fr auto auto; }
 .main { min-width: 0; }
 .r { text-align: right; }
+.actions { display: flex; gap: 8px; align-items: center; }
 .add { display: flex; gap: 8px; }
 .add input { flex: 1; }
 .warn-note { color: var(--warn); }
