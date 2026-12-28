@@ -87,7 +87,7 @@
           </div>
           <div class="params">
             <label v-for="(v, k) in s.values" :key="k" :class="{ changed: String(v) !== String(s.base[k]) }">
-              <span>{{ paramLabels[k] || k }}</span>
+              <span>{{ paramInputLabel(k) }}</span>
               <select v-if="typeof s.base[k] === 'boolean'" v-model="s.values[k]">
                 <option :value="true">是</option>
                 <option :value="false">否</option>
@@ -209,9 +209,9 @@
             <div v-if="chart.loading" class="empty">載入走勢中…</div>
             <p v-else-if="chart.error" class="error">{{ chart.error }}</p>
             <template v-else>
-              <PriceChart :code="t.code" :bars="chart.bars" :or-high="chart.or_high ?? undefined" :or-low="chart.or_low ?? undefined" :trade="t"
+              <PriceChart :code="t.code" :bars="chart.bars" :or-high="chart.or_high ?? undefined" :or-low="chart.or_low ?? undefined" :trade="t" full-day
                           :label="`${names[t.code] || t.code} ${t.trade_date} 走勢`" empty-text="沒有這天的 K 棒" />
-              <div class="small muted">白點：進場　青點：出場　橘線：均價線　虛線框：開盤區間</div>
+              <div class="small muted">白點：進場　青點：出場　橘線：均價線　虛線：開盤區間　下方：成交量</div>
             </template>
           </div>
         </div>
@@ -245,14 +245,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import EquityChart from '../components/EquityChart.vue'
 import PriceChart from '../components/PriceChart.vue'
 import { api, money, pnlClass } from '../store.js'
-
-const paramLabels = {
-  or_start: '開盤區間起點', or_minutes: '開盤區間分鐘', vol_lookback: '量能比較 K 棒數', vol_mult: '量能倍數',
-  stop_pct: '停損 %', stop_buffer_pct: '區間停損緩衝 %', reward_risk: '報酬風險比',
-  take_profit_pct: '固定停利 %（0 = 用報酬風險比）', min_reward_risk: '最低報酬風險比（0 = 不檢查）',
-  breakeven_trigger_pct: '獲利幾 % 移到保本（0 = 關閉）', vwap_exit_buffer_pct: 'VWAP 出場緩衝 %', min_range_ticks: '區間最少檔數',
-  last_entry: '最後進場時間', allow_long: '允許做多', allow_short: '允許做空', max_entries_per_code: '每檔每日進場次數',
-}
+import { paramInputLabel } from '../strategyParams.js'
 
 const envSections = { risk: '風控', costs: '成本', schedule: '時間' }
 const envLabels = {

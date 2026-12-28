@@ -14,9 +14,13 @@
       </div>
       <details>
         <summary class="small muted">參數</summary>
-        <table>
-          <tr v-for="(v, k) in s.params" :key="k"><td class="muted">{{ k }}</td><td class="r num">{{ v }}</td></tr>
-        </table>
+        <dl class="params">
+          <div v-for="(v, k) in s.params" :key="k" :class="{ off: unused(k, s.params) }">
+            <dt>{{ paramLabel(k) }}</dt>
+            <dd class="num">{{ paramValue(k, v) }}</dd>
+            <p v-if="paramInfo[k]" class="small muted">{{ paramInfo[k].help }}<template v-if="unused(k, s.params)">（目前沒用到：{{ paramInfo[k].why }}）</template></p>
+          </div>
+        </dl>
         <p class="small muted">參數請在 config/settings.yaml 修改後重新啟動，避免盤中改動策略邏輯。</p>
       </details>
       <div class="list">
@@ -38,6 +42,7 @@
 import { onMounted, ref } from 'vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { api } from '../store.js'
+import { paramInfo, paramLabel, paramValue } from '../strategyParams.js'
 
 const list = ref([])
 const error = ref('')
@@ -45,6 +50,7 @@ const pending = ref(null)
 const busy = ref(false)
 const dlgError = ref('')
 
+const unused = (k, params) => !!paramInfo[k]?.unused?.(params)
 const passed = (s) => s.signals_today.filter((g) => g.risk_ok).length
 
 async function load() {
@@ -80,6 +86,12 @@ onMounted(load)
 </script>
 
 <style scoped>
+.params { margin: 6px 0 0; }
+.params > div { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 4px; border-bottom: 1px solid var(--line); }
+.params dt { font-size: 14px; }
+.params dd { margin: 0; font-size: 14px; font-weight: 600; text-align: right; }
+.params p { grid-column: 1 / -1; margin: 0; line-height: 1.5; }
+.params .off dt, .params .off dd { opacity: .5; }
 details { margin: 10px 0; }
 .item { display: grid !important; grid-template-columns: 48px 64px 90px 1fr; }
 </style>

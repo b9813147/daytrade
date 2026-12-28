@@ -1,12 +1,19 @@
 <template>
   <svg v-if="bars.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" :aria-label="label || `${code} 今日走勢`">
     <line v-for="t in yTicks" :key="'g' + t" :x1="L" :x2="W - R" :y1="y(t)" :y2="y(t)" class="grid" />
-    <text v-for="t in yTicks" :key="'t' + t" :x="W - R + 4" :y="y(t) + 4" class="axis">{{ t }}</text>
+    <text v-for="t in yTicks" :key="'t' + t" :x="W - R + 6" :y="y(t) + 6" class="axis">{{ t }}</text>
+    <g v-for="t in xTicks" :key="'x' + t.text">
+      <line :x1="t.x" :x2="t.x" :y1="T" :y2="H - B" class="grid" />
+      <text :x="t.x" :y="H - 6" class="axis" :text-anchor="t.anchor">{{ t.text }}</text>
+    </g>
     <template v-if="orHigh != null">
       <line :x1="L" :x2="W - R" :y1="y(orHigh)" :y2="y(orHigh)" class="or" />
       <line :x1="L" :x2="W - R" :y1="y(orLow)" :y2="y(orLow)" class="or" />
-      <text :x="L + 2" :y="y(orHigh) - 4" class="axis">開盤區間 {{ orLow }}–{{ orHigh }}</text>
+      <text :x="W - R - 4" :y="y(orHigh) - 6" class="axis" text-anchor="end">開盤區間 {{ orLow }}–{{ orHigh }}</text>
     </template>
+    <text :x="L" :y="VT - 4" class="axis">量（張）最高 {{ maxVol.toLocaleString() }}</text>
+    <rect v-for="(b, i) in bars" :key="'v' + b.start" :x="x(i) - bw / 2" :width="bw" :y="H - B - volH(b.volume)"
+          :height="volH(b.volume)" class="vol" :class="b.close >= b.open ? 'u' : 'd'" />
     <g v-for="(b, i) in bars" :key="b.start">
       <line :x1="x(i)" :x2="x(i)" :y1="y(b.high)" :y2="y(b.low)" :class="b.close >= b.open ? 'u' : 'd'" />
       <rect :x="x(i) - bw / 2" :width="bw" :y="y(Math.max(b.open, b.close))"
@@ -23,8 +30,6 @@
         <text :x="m.tx" :y="m.ty" class="filltext" :text-anchor="m.anchor">{{ m.text }}</text>
       </g>
     </g>
-    <text :x="L" :y="H - 4" class="axis">{{ bars[0].start.slice(11, 16) }}</text>
-    <text :x="W - R" :y="H - 4" class="axis" text-anchor="end">{{ bars[bars.length - 1].start.slice(11, 16) }}</text>
   </svg>
   <div v-else class="empty">{{ emptyText }}</div>
 </template>
@@ -38,15 +43,35 @@ const props = defineProps({
   signals: { type: Array, default: () => [] },
   label: String, emptyText: { type: String, default: '今天還沒有 K 棒' },
   trade: Object,                        // 回測的一筆交易：標出進場、出場
+  fullDay: Boolean,                     // 橫軸固定 09:00～13:30，沒成交的分鐘留空
 })
-const W = 640, H = 300, L = 6, R = 52, T = 12, B = 20
+const W = 640, H = 520, L = 26, R = 72, T = 14, B = 30
+const VT = 410, PB = 385                // 成交量區的上緣、價格區的下緣
 
 const lo = computed(() => Math.min(...props.bars.map((b) => b.low), props.orLow ?? Infinity))
 const hi = computed(() => Math.max(...props.bars.map((b) => b.high), props.orHigh ?? -Infinity))
 const pad = computed(() => (hi.value - lo.value) * 0.08 || 1)
-const y = (v) => T + (H - T - B) * (1 - (v - (lo.value - pad.value)) / (hi.value - lo.value + 2 * pad.value))
-const step = computed(() => (W - L - R) / Math.max(1, props.bars.length))
-const x = (i) => L + step.value * (i + 0.5)
+const y = (v) => T + (PB - T) * (1 - (v - (lo.value - pad.value)) / (hi.value - lo.value + 2 * pad.value))
+const OPEN = 9 * 60, MINUTES = 271       // 09:00～13:30
+const minute = (b) => Number(b.start.slice(11, 13)) * 60 + Number(b.start.slice(14, 16))
+const slots = computed(() => (props.fullDay ? MINUTES : Math.max(1, props.bars.length)))
+const step = computed(() => (W - L - R) / slots.value)
+const at = (slot) => L + step.value * (slot + 0.5)
+const x = (i) => at(props.fullDay ? minute(props.bars[i]) - OPEN : i)
+const maxVol = computed(() => Math.max(1, ...props.bars.map((b) => b.volume)))
+const volH = (v) => ((H - B - VT) * v) / maxVol.value
+
+const hm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+const xTicks = computed(() => {
+  if (props.fullDay) {
+    const out = []
+    for (let m = OPEN; m <= OPEN + 270; m += 30) out.push({ x: at(m - OPEN), text: hm(m), anchor: 'middle' })
+    return out
+  }
+  const n = props.bars.length                        // 盤中：平均標 4 個時間，重複的不標
+  const idx = [...new Set([0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1])]
+  return idx.map((i, k) => ({ x: x(i), text: props.bars[i].start.slice(11, 16), anchor: k === 0 ? 'start' : i === n - 1 ? 'end' : 'middle' }))
+})
 const bw = computed(() => Math.max(1, step.value * 0.6))
 
 const yTicks = computed(() => {
@@ -90,7 +115,7 @@ const fill = computed(() => {
   const mark = (i, price, text, cls, up) => {
     const right = x(i) > W * 0.6
     return { x: x(i), y: y(price), text, cls, anchor: right ? 'end' : 'start', tx: x(i) + (right ? -10 : 10),
-      ty: Math.max(T + 14, Math.min(H - B - 4, y(price) + (up ? -12 : 24))) }
+      ty: Math.max(T + 18, Math.min(PB - 4, y(price) + (up ? -12 : 24))) }
   }
   return { a, b, marks: [mark(a, t.entry_price, `${t.side === 'long' ? '買進' : '放空'} ${t.entry_price}`, 'in', above),
     mark(b, t.exit_price, `${t.side === 'long' ? '賣出' : '回補'} ${t.exit_price}`, 'out', !above)] }
@@ -106,7 +131,8 @@ function tri(i, price, dir) {
 <style scoped>
 .chart { width: 100%; height: auto; display: block; }
 .grid { stroke: #1d2127; stroke-width: 1; }
-.axis { fill: #8b939e; font-size: 11px; }
+.axis { fill: #8b939e; font-size: 17px; }
+.vol { opacity: .55; }
 .u { stroke: var(--up); fill: var(--up); }
 .d { stroke: var(--down); fill: var(--down); }
 .vwap { fill: none; stroke: #f6ad55; stroke-width: 1.5; }
@@ -117,5 +143,5 @@ function tri(i, price, dir) {
 .fillmark { stroke: #000; stroke-width: 2; }
 .fillmark.in { fill: var(--text); }
 .fillmark.out { fill: var(--accent); }
-.filltext { fill: var(--text); font-size: 17px; font-weight: 600; paint-order: stroke; stroke: #0d0f12; stroke-width: 5px; }
+.filltext { fill: var(--text); font-size: 21px; font-weight: 600; paint-order: stroke; stroke: #0d0f12; stroke-width: 5px; }
 </style>

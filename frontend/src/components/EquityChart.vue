@@ -17,9 +17,13 @@
         <line v-if="at != null" :x1="x(idx)" :x2="x(idx)" :y1="T" :y2="H - B" class="cross" />
         <circle :cx="x(idx)" :cy="y(cur.cum)" r="6" class="dot" />
       </template>
-      <text :x="L" :y="H - 5" class="axis">{{ pts[0]?.trade_date }}</text>
-      <text v-if="pts.length > 1" :x="W - R" :y="H - 5" class="axis" text-anchor="end">{{ pts[pts.length - 1].trade_date }}</text>
+      <text v-for="d in dates" :key="d.i" :x="x(d.i)" :y="H - 6" class="axis" :text-anchor="d.anchor">{{ d.text }}</text>
     </svg>
+    <div class="facts small">
+      <span>期間 <b class="num">{{ pts[0]?.trade_date }}～{{ pts[pts.length - 1]?.trade_date }}</b></span>
+      <span>最高 <b class="num" :class="pnlClass(peak.cum)">{{ money(peak.cum) }}</b><span class="muted">（{{ peak.day }}）</span></span>
+      <span>最大回撤 <b class="num" :class="pnlClass(dd.value)">{{ money(dd.value) }}</b><span v-if="dd.value" class="muted">（{{ dd.from }}～{{ dd.to }}）</span></span>
+    </div>
   </div>
 </template>
 
@@ -29,7 +33,7 @@ import { computed, ref, watch } from 'vue'
 import { money, pnlClass } from '../store.js'
 
 const props = defineProps({ daily: { type: Array, default: () => [] }, split: String })
-const W = 640, H = 260, L = 6, R = 62, T = 12, B = 26
+const W = 640, H = 400, L = 8, R = 78, T = 14, B = 32
 const svg = ref(null)
 const at = ref(null)
 watch(() => props.daily, () => { at.value = null })
@@ -60,6 +64,27 @@ const splitX = computed(() => {
   const i = pts.value.findIndex((p) => p.trade_date > props.split)
   return i <= 0 ? null : (x(i - 1) + x(i)) / 2
 })
+// 橫軸最多標 5 個日期；頭尾靠邊對齊才不會被切掉
+const dates = computed(() => {
+  const n = pts.value.length
+  if (!n) return []
+  const k = Math.min(5, n)
+  const idx = [...new Set(Array.from({ length: k }, (_, j) => Math.round(((n - 1) * j) / Math.max(1, k - 1))))]
+  return idx.map((i, j) => ({ i, text: pts.value[i].trade_date.slice(5).replace('-', '/'),
+    anchor: n === 1 ? 'middle' : j === 0 ? 'start' : i === n - 1 ? 'end' : 'middle' }))
+})
+// 從 0 開始算，一開始就賠也算回撤
+const walk = computed(() => {
+  let top = { cum: 0, day: '起點' }
+  let worst = { value: 0, from: '', to: '' }
+  for (const p of pts.value) {
+    if (p.cum > top.cum) top = { cum: p.cum, day: p.trade_date.slice(5) }
+    if (p.cum - top.cum < worst.value) worst = { value: p.cum - top.cum, from: top.day, to: p.trade_date.slice(5) }
+  }
+  return { top, worst }
+})
+const peak = computed(() => walk.value.top)
+const dd = computed(() => walk.value.worst)
 const label = (v) => (Math.abs(v) >= 10000 ? `${+(v / 10000).toFixed(1)}萬` : v.toLocaleString('zh-TW'))
 
 function move(e) {
@@ -77,9 +102,11 @@ function key(d) { at.value = Math.max(0, Math.min(pts.value.length - 1, idx.valu
 .chart { width: 100%; height: auto; display: block; touch-action: pan-y; outline-offset: 4px; }
 .grid { stroke: #1d2127; }
 .zero { stroke: #4a525c; }
-.axis { fill: #8b939e; font-size: 15px; }
+.axis { fill: #8b939e; font-size: 18px; }
 .line { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; }
 .cross { stroke: #8b939e; }
 .dot { fill: var(--accent); stroke: var(--panel); stroke-width: 2; }
+.facts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0 4px; }
+.facts b { font-weight: 600; }
 .split { stroke: var(--warn); stroke-dasharray: 4 4; opacity: .7; }
 </style>
