@@ -22,6 +22,7 @@ from .service import BacktestError, fetch_kbars
 log = logging.getLogger(__name__)
 
 MAX_DAYS = 130                     # 一次最多回測幾個日曆天（避免一次用掉太多流量）
+PRIOR_DAYS = 14                    # 監控清單回測往前多看幾個日曆天找前一日收盤（涵蓋春節以外的連假）
 MARKET_DATA_READY = time(13, 35)   # 這個時間之後抓的 1 分 K 才有當天完整資料
 Progress = Callable[[str], None]
 
@@ -124,7 +125,8 @@ def prepare(source: str, start: date, end: date, cache: BarCache, codes: Optiona
     if source == "watchlist":
         if not codes:
             raise BacktestError("監控清單是空的")
-        need = {c: (start, end) for c in codes}
+        # 往前多抓幾天：第一天也要有前一個交易日的收盤，才算得出漲跌停（只抓一天時尤其重要）
+        need = {c: (start - timedelta(days=PRIOR_DAYS), end) for c in codes}
     else:
         need: Dict[str, Tuple[date, date]] = {}
         for d, per in (picks or {}).items():
@@ -148,9 +150,10 @@ def prepare(source: str, start: date, end: date, cache: BarCache, codes: Optiona
     bars: Dict[date, List[Bar]] = {}
     prev_closes: Dict[date, Dict[str, float]] = {}
     if source == "watchlist":
-        all_days = sorted({d for m in per_code.values() for d in m})
+        all_days = sorted({d for m in per_code.values() for d in m if d >= start})
         for d in all_days:
             bars[d] = [x for c in per_code for x in per_code[c].get(d, [])]
+            prev_closes[d] = {c: m[max(p)][-1].close for c, m in per_code.items() if (p := [x for x in m if x < d])}
     else:
         missing = 0
         for d in sorted(picks or {}):

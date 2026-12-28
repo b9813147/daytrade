@@ -106,6 +106,9 @@ class Trader(BrokerListener):
         self._risk_purpose = Purpose.RISK
         self._last_preflight: Optional[datetime] = None
         self._history_restore_attempted_date: Optional[date] = None
+        self._contracts_day: Optional[date] = None          # 哪一天的商品檔已經確認是當天的
+        self._contracts_try: Optional[datetime] = None
+        self._contracts_warned = False
 
     # ================= 監控清單 =================
     # 網頁上編輯的清單存在資料庫（key = watchlist），有存過就以它為準，否則用 settings.yaml。
@@ -362,6 +365,7 @@ class Trader(BrokerListener):
             if self.ready and not self.subscribed and PHASE_ORDER.index(self.phase) >= PHASE_ORDER.index(Phase.SUBSCRIBE):
                 await self._subscribe()
         if self.ready:
+            await self._refresh_contracts(now)
             await self._restore_intraday_history()
         if self.phase in (Phase.CLOSED, Phase.POST) or not self.ready:
             await self.notifier.tick()
@@ -417,6 +421,8 @@ class Trader(BrokerListener):
         self._risk_flatten_at = None
         self._risk_flatten_stage = 0
         self._history_restore_attempted_date = None
+        self._contracts_day = self._contracts_try = None
+        self._contracts_warned = False
         # 重啟時把今天已實現的損益與進場次數接回來，單日虧損上限才不會被重啟洗掉
         today = self.store.trades(day=day)
         if today:
@@ -627,6 +633,51 @@ class Trader(BrokerListener):
             return False
         ordered = sorted(bar.start for bar in bars)
         return ordered[0] <= start + timedelta(minutes=1) and ordered[-1] >= end - timedelta(minutes=1)
+
+    async def _refresh_contracts(self, now: datetime) -> None:
+        """08:30 起重新下載商品檔，直到確認是當天的。
+
+        07:30 啟動檢查時券商還沒更新，參考價和漲跌停是前一個交易日的；拿來算停利上限與報酬風險比，
+        會把該進場的訊號擋掉，也會把委託價夾在錯的範圍。過期的漲跌停寧可當成不知道，也不要用。"""
+        refresh = getattr(self.broker, "refresh_contracts", None)
+        if self._contracts_day == now.date() or not callable(refresh) or self.phase is None:
+            return
+        if not PHASE_ORDER.index(Phase.SUBSCRIBE) <= PHASE_ORDER.index(self.phase) < PHASE_ORDER.index(Phase.EXIT_ONLY):
+            return
+        if self._contracts_try is not None and (now - self._contracts_try).total_seconds() < 60:
+            return
+        self._contracts_try = now
+        error = ""
+        try:
+            await self._call(refresh)
+        except Exception as exc:  # noqa: BLE001 -- 下載失敗就用現有的資料核對日期，之後再試
+            error = str(exc)
+        stale = []
+        for w in self.watch:
+            old = self.specs.get(w.code)
+            try:
+                spec = await self._call(self.broker.contract, w.code)
+            except Exception as exc:  # noqa: BLE001
+                error = error or str(exc)
+                spec = old
+            if spec is None:
+                continue
+            if old is not None:
+                spec.multiplier, spec.underlying = old.multiplier, old.underlying
+            if spec.update_date and spec.update_date != now.date().isoformat():
+                stale.append(w.code)
+                spec.limit_up = spec.limit_down = 0.0
+            elif spec.reference and not spec.limit_up:
+                spec.limit_up, spec.limit_down = limit_prices(spec.reference)
+            self.specs[w.code] = spec
+            self.store.upsert_contract(spec.to_dict(), now)
+        if not stale and not error:
+            self._contracts_day = now.date()
+            self.bus.publish("contracts", {"codes": self.codes}, message="參考價與漲跌停已更新為今天的資料")
+        elif not self._contracts_warned:
+            self._contracts_warned = True
+            why = error or f"{len(stale)} 檔還是舊資料：" + "、".join(stale[:5])
+            self._notes.append(("warning", f"今天的漲跌停資料還沒更新（{why}），每分鐘重試；更新前不使用漲跌停"))
 
     async def _subscribe(self) -> None:
         unders = [w.underlying for w in self.watch if w.underlying]

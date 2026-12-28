@@ -146,6 +146,15 @@ class ShioajiBroker(Broker):
     def clear_cache(self) -> None:
         self._contracts.clear()
 
+    def refresh_contracts(self) -> None:
+        """重新下載商品檔。永豐約 08:00 才更新成當天的參考價與漲跌停，太早登入拿到的是前一個交易日的。"""
+        self._query_rl.acquire()
+        try:
+            self.api.fetch_contracts(contract_download=True)
+        except Exception as exc:  # noqa: BLE001
+            raise BrokerError(f"下載商品檔失敗：{exc}") from exc
+        self.clear_cache()
+
     def _resolve(self, code: str):
         if code in self._contracts:
             return self._contracts[code]
@@ -166,6 +175,7 @@ class ShioajiBroker(Broker):
             code=code, name=str(_get(c, "name", "")), multiplier=int(unit),
             reference=float(_get(c, "reference", 0) or 0), limit_up=float(_get(c, "limit_up", 0) or 0),
             limit_down=float(_get(c, "limit_down", 0) or 0), day_trade=_name(_get(c, "day_trade")) or "No",
+            update_date=str(_get(c, "update_date", "") or "").replace("/", "-")[:10],
         )
 
     def subscribe(self, codes: List[str], underlyings: List[str]) -> None:

@@ -124,6 +124,7 @@ class ContractSpec:
     limit_down: float = 0.0
     underlying: str = ""             # 保留欄位（股票本身就是標的）
     day_trade: str = "Yes"           # 可否當沖：Yes 可先買後賣也可先賣後買；OnlyBuy 只能先買後賣；No 不可當沖
+    update_date: str = ""            # 券商合約資料的日期（YYYY-MM-DD）；空字串 = 來源沒提供
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)

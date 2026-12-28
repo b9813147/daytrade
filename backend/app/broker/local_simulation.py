@@ -51,6 +51,11 @@ class LocalSimulationBroker(Broker, BrokerListener):
         self.local.specs[code] = spec
         return spec
 
+    def refresh_contracts(self) -> None:
+        method = getattr(self._data_broker, "refresh_contracts", None)
+        if callable(method):
+            method()
+
     def subscribe(self, codes: List[str], underlyings: List[str]) -> None:
         self._data_broker.subscribe(codes, underlyings)
 

@@ -434,3 +434,21 @@ def test_backtest_names_and_trade_chart(settings, store):
                 {"code": "2330", "day": "2027-01-05", "report": "../../x"}):
         assert client.get("/api/backtest/chart", params=bad, headers=h).status_code == 400
     assert client.get("/api/backtest/chart", params=q).status_code == 401
+
+
+def test_watchlist_backtest_first_day_has_prev_close():
+    from datetime import date as D
+    from backtest import multi
+
+    prev, d1 = D(2027, 1, 4), D(2027, 1, 5)
+
+    class FakeCache:
+        fetched = 0
+
+        def get(self, code, a, b):
+            data = {prev: [bar(code, 9, 0, 10, 10, 10, 9.5, 1, day=prev)], d1: [bar(code, 9, 0, 10, 10, 10, 10, 1, day=d1)]}
+            return {d: v for d, v in data.items() if a <= d <= b}
+
+    bars, prevs, _ = multi.prepare("watchlist", d1, d1, FakeCache(), codes=["1111"])
+    assert list(bars) == [d1]                                  # 前一天只拿來算漲跌停，不會被回測
+    assert prevs == {d1: {"1111": 9.5}}

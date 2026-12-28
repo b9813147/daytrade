@@ -216,3 +216,57 @@ def test_stale_quotes_block_entries(settings, store):
     run(settings, store, ticks + [Tick("AAAR1", at(13, 44), 500.0, 1)])
     events = store.risk_events(DAY)
     assert any(e["rule"] == "stale" for e in events)
+
+
+def _stale_broker(monkeypatch, ready_at):
+    """07:30 拿到前一個交易日的商品檔（參考價 600），ready_at 之後重新下載才是今天的（500）。"""
+    import app.replay as replay
+    from app.broker.sim_broker import SimBroker
+
+    class Stale(SimBroker):
+        refreshed = []
+
+        def refresh_contracts(self):
+            self.refreshed.append(self.clock.now())
+
+        def contract(self, code):
+            fresh = bool(self.refreshed) and self.refreshed[-1] >= ready_at
+            ref = 500.0 if fresh else 600.0
+            up, down = limit_prices(ref)
+            spec = ContractSpec(code, code, 100, ref, up, down,
+                                update_date=(DAY if fresh else DAY - timedelta(days=1)).isoformat())
+            self.specs[code] = spec
+            return spec
+    Stale.refreshed = []
+    monkeypatch.setattr(replay, "SimBroker", Stale)
+    return Stale
+
+
+def test_stale_contracts_are_refreshed_before_open(settings, store, monkeypatch):
+    broker = _stale_broker(monkeypatch, at(8, 32))
+    seen = {}
+
+    async def snap(trader, _):
+        spec = trader.specs["AAAR1"]
+        seen[trader.clock.now().strftime("%H:%M")] = (spec.reference, spec.limit_down)
+    trader = run(settings, store, flat_ticks(), hooks={at(8, 0): snap, at(8, 31, 30): snap, at(8, 35): snap})
+    assert seen["08:00"] == (600.0, 540.0)
+    assert seen["08:31"] == (600.0, 0.0)                       # 確認是舊資料：漲跌停不拿來用
+    assert seen["08:35"] == (500.0, 450.0)
+    assert trader.specs["AAAR1"].multiplier == 100
+    assert broker.refreshed[0] == at(8, 30) and len(broker.refreshed) == 3    # 每分鐘一次，成功就停
+    assert sum("漲跌停資料還沒更新" in m for m in trader.notifier.sent_log) == 1
+
+
+def test_failed_contract_refresh_retries_without_blocking(settings, store, monkeypatch):
+    broker = _stale_broker(monkeypatch, at(8, 0))
+    calls = []
+
+    def boom(self):
+        calls.append(self.clock.now())
+        if len(calls) < 3:
+            raise RuntimeError("下載逾時")
+        self.refreshed.append(self.clock.now())
+    monkeypatch.setattr(broker, "refresh_contracts", boom)
+    trader = run(settings, store, flat_ticks())
+    assert len(calls) == 3 and trader.specs["AAAR1"].reference == 500.0
