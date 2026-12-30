@@ -144,13 +144,14 @@ class Signal:
     indicators: Dict[str, Any] = field(default_factory=dict)
     risk_ok: Optional[bool] = None
     risk_reason: str = ""
+    alert_only: bool = False         # 過了最後進場時間：只通知，不下單
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id, "ts": self.ts.isoformat(), "strategy": self.strategy, "code": self.code,
             "side": self.side.value, "price": self.price, "stop": self.stop, "target": self.target,
             "reason": self.reason, "indicators": self.indicators, "risk_ok": self.risk_ok,
-            "risk_reason": self.risk_reason,
+            "risk_reason": self.risk_reason, "alert_only": self.alert_only,
         }
 
 

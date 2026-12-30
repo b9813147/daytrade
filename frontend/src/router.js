@@ -21,4 +21,16 @@ router.beforeEach((to) => {
   if (!to.meta.public && !state.token) return '/login'
 })
 
+// 系統更新後，還開著的舊頁面會找不到舊版的頁面檔案（畫面整片空白），重新載入一次就會拿到新版。
+// 10 秒內只重載一次，後端真的連不上時才不會一直重整。
+router.onError((err, to) => {
+  if (!/dynamically imported module|Importing a module script failed|preload CSS/i.test(err?.message || '')) return
+  let last = 0
+  try {
+    last = Number(sessionStorage.getItem('reloaded_at')) || 0
+    sessionStorage.setItem('reloaded_at', String(Date.now()))
+  } catch { return }
+  if (Date.now() - last > 10000) location.assign(to.fullPath)
+})
+
 export default router

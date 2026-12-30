@@ -10,7 +10,7 @@
       </div>
       <div class="state small">
         <span class="badge">{{ s?.phase_label || '—' }}</span>
-        <span class="badge" :class="stateBadge">{{ stateText }}</span>
+        <span v-if="!closed" class="badge" :class="stateBadge">{{ stateText }}</span>
         <span v-if="s?.risk?.state_reason" class="muted">{{ s.risk.state_reason }}</span>
       </div>
       <div v-if="blocks.length" class="small warn-text">只出不進：{{ blocks.join('、') }}</div>
@@ -23,6 +23,16 @@
       <div v-if="near.length" class="small muted near">
         接近條件：<span v-for="n in near" :key="n.code">{{ n.code }} {{ Math.round(n.progress * 100) }}%　</span>
       </div>
+    </section>
+
+    <section v-if="signals.length" class="signals" aria-label="今日訊號">
+      <div class="small muted">今日訊號</div>
+      <router-link v-for="g in shownSignals" :key="g.id" :to="`/symbols/${g.code}`" class="sig small">
+        <span class="num muted">{{ g.ts.slice(11, 16) }}</span>
+        <span><strong>{{ g.name || g.code }}</strong> <span v-if="g.name" class="muted">{{ g.code }}</span><span class="why" :class="{ ok: g.risk_ok }">{{ g.risk_ok ? '已下單' : g.risk_reason }}</span></span>
+        <span class="num" :class="g.side === 'long' ? 'up' : 'down'">{{ g.side === 'long' ? '多' : '空' }} {{ g.price }}</span>
+      </router-link>
+      <button v-if="signals.length > 8" class="btn small more" @click="allSignals = !allSignals">{{ allSignals ? '收合' : `顯示全部 ${signals.length} 個` }}</button>
     </section>
 
     <section class="positions">
@@ -45,7 +55,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { hhmm, money, pnlClass, state } from '../store.js'
 
 const s = computed(() => state.status)
@@ -58,9 +68,14 @@ const funnelRows = computed(() => [
   { label: '持倉', value: f.value.positions ?? 0 },
 ])
 const near = computed(() => f.value.near_codes || [])
+const signals = computed(() => s.value?.signals || [])
+const allSignals = ref(false)
+const shownSignals = computed(() => (allSignals.value ? signals.value : signals.value.slice(0, 8)))
 const positions = computed(() => s.value?.positions || [])
 const events = computed(() => state.events.slice(0, 8))
 const blocks = computed(() => Object.values(s.value?.risk?.blocks || {}))
+// 收盤後系統狀態正常就不顯示，避免看起來還在運作；有問題（停止、只出不進）仍然要看得到
+const closed = computed(() => ['post', 'closed'].includes(s.value?.phase) && s.value?.risk?.state === 'normal')
 const stateText = computed(() => ({ normal: '正常', exit_only: '只出不進', flatten: '平倉中', halted: '已停止' })[s.value?.risk?.state] || '—')
 const stateBadge = computed(() => ({ normal: 'ok', exit_only: 'warn', flatten: 'warn', halted: 'bad' })[s.value?.risk?.state] || '')
 </script>
@@ -75,6 +90,12 @@ const stateBadge = computed(() => ({ normal: 'ok', exit_only: 'warn', flatten: '
   border-bottom: 1px solid rgba(255,255,255,.12); }
 .frow .num { font-size: 17px; }
 .near { margin-top: 8px; }
+.signals { margin: 18px 0; }
+.sig { display: grid; grid-template-columns: 44px 1fr auto; gap: 10px; align-items: baseline; padding: 8px 0;
+  border-bottom: 1px solid rgba(255,255,255,.08); color: var(--text); text-decoration: none; }
+.why { display: block; color: var(--muted); margin-top: 2px; }
+.why.ok { color: var(--accent); }
+.more { margin-top: 10px; }
 .positions { margin: 18px 0; }
 .pos { display: grid; grid-template-columns: 1fr auto auto auto; gap: 10px; padding: 8px 0; font-size: 15px;
   font-weight: 600; text-shadow: 0 1px 4px #000; }

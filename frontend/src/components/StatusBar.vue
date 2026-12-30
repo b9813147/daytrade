@@ -20,8 +20,7 @@ onBeforeUnmount(() => clearInterval(timer))
 
 const s = computed(() => state.status)
 const age = computed(() => (state.lastUpdate ? (now.value - state.lastUpdate) / 1000 : null))
-const quoteExpected = computed(() => ['trading', 'exit_only', 'flatten_1', 'flatten_2', 'flatten_3']
-  .includes(s.value?.phase))
+const quoteExpected = computed(() => !!s.value?.quotes_expected)
 const quoteAge = computed(() => s.value?.quote_age_s)
 const quoteStale = computed(() => quoteExpected.value && (s.value?.risk?.blocks?.stale
   || (quoteAge.value != null && quoteAge.value > (s.value?.quote_stale_after_s ?? 10))))

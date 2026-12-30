@@ -18,6 +18,7 @@ class RiskDecision:
     ok: bool
     reason: str = ""
     qty: int = 0
+    rule: str = ""                               # 需要另外統計的原因（funds = 資金不足）
 
 
 @dataclass
@@ -159,9 +160,10 @@ class RiskManager:
         if ctx.volume_5m is not None and ctx.volume_5m < c.min_volume_5m:
             return RiskDecision(False, f"近 5 分鐘成交量 {ctx.volume_5m} 張低於 {c.min_volume_5m} 張")
         if ctx.margin_usage_pct is not None and ctx.margin_usage_pct >= c.max_margin_usage_pct:
-            return RiskDecision(False, f"交易額度使用率 {ctx.margin_usage_pct:.0f}% 已達上限")
+            return RiskDecision(False, f"交易額度使用率 {ctx.margin_usage_pct:.0f}% 已達上限", rule="funds")
         if ctx.order_value is not None and ctx.available_funds is not None and ctx.order_value > ctx.available_funds:
-            return RiskDecision(False, f"可用交易額度 {ctx.available_funds:,.0f} 元不夠這筆 {ctx.order_value:,.0f} 元")
+            return RiskDecision(False, f"可用交易額度 {ctx.available_funds:,.0f} 元不夠這筆 {ctx.order_value:,.0f} 元",
+                                rule="funds")
         return RiskDecision(True, "通過", qty=c.max_qty_per_order)
 
     def stops_for(self, code: str) -> int:

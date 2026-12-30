@@ -7,6 +7,10 @@
 - 跳空穿過停損價，用開盤價（更差的價格）出場。
 - 跌停鎖死（最高 = 最低 = 跌停價）時多單出不去，順延到下一根；空單遇漲停鎖死同理。
 - 09:05 前不進場、13:00 後不開新倉、flatten_1（預設 13:15）起強制出場。
+- 資金：每天從 trading.capital_twd 起算，跟本機模擬一樣，進場金額（多空都算）不能超過
+  「資金＋當天已實現損益－持倉市值」；同時出現的訊號先到先用。
+- 過了最後進場時間的訊號（alert_only）不算進成績，但會用同樣的規則另外模擬「如果有進場」的損益，
+  放在 signals 的 sim；資金與檔數跟真正的持倉一起計算，同一檔持有中不重複進場。
 - 成本：手續費買賣都收（有最低金額）、證交稅只有賣出收（現股當沖 0.15%）。
 """
 from __future__ import annotations
@@ -64,6 +68,7 @@ class _Pos:
 class BTResult:
     trades: List[BTTrade] = field(default_factory=list)
     rejected: List[Dict] = field(default_factory=list)
+    signals: List[Dict] = field(default_factory=list)      # 所有訊號與結果（進場／沒進場的原因）
     days: List[str] = field(default_factory=list)
 
 
@@ -132,6 +137,16 @@ class BacktestEngine:
     def _cost(self, code: str, price: float, qty: int, action: Action) -> float:
         return leg_costs(price, qty, self.specs[code].multiplier, self.s.costs, action)
 
+    def _intrabar_exit(self, pos: _Pos, bar: Bar) -> Optional[Tuple[float, str]]:
+        """K 棒內有沒有碰到停損或停利（同時碰到當作先停損）。回傳 (出場價, 原因)。"""
+        long = pos.side is Side.LONG
+        if bar.low <= pos.stop if long else bar.high >= pos.stop:
+            worse = min(pos.stop, bar.open) if long else max(pos.stop, bar.open)
+            return add_ticks(worse, -self.slip * pos.side.sign), "停損"
+        if bar.high >= pos.target if long else bar.low <= pos.target:
+            return pos.target, "停利"
+        return None
+
     def run(self, bars_by_day: Dict[date, List[Bar]],
             prev_closes: Optional[Dict[date, Dict[str, float]]] = None) -> BTResult:
         """prev_closes：每天各股的前一日收盤（系統選股時每天的股票不同，前一天不一定在資料裡）。"""
@@ -157,23 +172,110 @@ class BacktestEngine:
             spec.limit_up, spec.limit_down = limits.get(c, (0.0, 0.0))
         positions: Dict[str, _Pos] = {}
         pending_entry: Dict[str, Tuple] = {}       # code → (signal, qty)
+        pending_row: Dict[str, Dict] = {}          # code → 這個進場訊號在 res.signals 的那一筆
         pending_exit: Dict[str, str] = {}          # code → 原因
         realized = 0.0
         halted_flatten = False
         last_close: Dict[str, float] = {}
+        capital = self.s.trading.capital_twd
+
+        def value(c: str, price: float, qty: int) -> float:
+            return price * qty * self.specs[c].multiplier
+
+        def used_funds() -> float:
+            held = sum(value(p.code, last_close.get(p.code, p.entry_price), p.qty) for p in positions.values())
+            return held + sum(value(c, s.price, q) for c, (s, q) in pending_entry.items())
+
+        def settle(pos: _Pos, price: float) -> Tuple[float, float, float]:
+            gross = (price - pos.entry_price) * pos.qty * pos.side.sign * self.specs[pos.code].multiplier
+            costs = pos.entry_cost + self._cost(pos.code, price, pos.qty, Action.to_close(pos.side))
+            return gross, costs, gross - costs
 
         def close(pos: _Pos, price: float, ts: datetime, reason: str) -> None:
             nonlocal realized
-            mult = self.specs[pos.code].multiplier
-            gross = (price - pos.entry_price) * pos.qty * pos.side.sign * mult
-            costs = pos.entry_cost + self._cost(pos.code, price, pos.qty, Action.to_close(pos.side))
-            net = gross - costs
+            gross, costs, net = settle(pos, price)
             realized += net
             res.trades.append(BTTrade(day.isoformat(), pos.code, pos.side.value, pos.qty,
                                       pos.entry_ts.isoformat(), pos.entry_price, ts.isoformat(), price,
                                       round(gross, 2), round(costs, 2), round(net, 2), reason, pos.strategy))
             risk.on_trade_closed(pos.code, net, reason == "停損", ts)
             del positions[pos.code]
+
+        # ---- 過了進場時間的訊號：另外模擬，不影響上面的持倉與損益 ----
+        late_pending: Dict[str, Tuple] = {}        # code → (signal, qty, row)
+        late_pos: Dict[str, Tuple[_Pos, Dict]] = {}
+        late_exit: Dict[str, str] = {}
+        late_realized = 0.0
+
+        def late_close(code: str, price: float, ts: datetime, reason: str) -> None:
+            nonlocal late_realized
+            pos, row = late_pos.pop(code)
+            late_exit.pop(code, None)
+            _, costs, net = settle(pos, price)
+            late_realized += net
+            row["sim"] = {"side": pos.side.value, "entry_ts": pos.entry_ts.isoformat(), "entry_price": pos.entry_price,
+                          "exit_ts": ts.isoformat(), "exit_price": price, "costs": round(costs, 2),
+                          "net": round(net, 2), "exit_reason": reason}
+
+        def late_signal(sig, row: Dict, now: datetime) -> None:
+            if now.time() >= self.t_flatten:
+                row["sim_note"] = "已過強制出場時間"
+                return
+            equity = capital + realized + late_realized
+            used = used_funds() + sum(value(c, last_close.get(c, p.entry_price), p.qty) for c, (p, _) in late_pos.items()) \
+                + sum(value(c, s.price, q) for c, (s, q, _) in late_pending.items())
+            d = risk.check_entry(EntryContext(
+                now=now, phase_allows_entry=True, code=sig.code,
+                open_positions=len(positions) + len(pending_entry) + len(late_pos) + len(late_pending),
+                has_position_in_code=sig.code in late_pos, has_working_entry=sig.code in late_pending,
+                volume_5m=ctx.volume_since(sig.code, now - timedelta(minutes=5)),
+                margin_usage_pct=100.0 * used / equity if equity > 0 else 100.0,
+                order_value=value(sig.code, sig.price, self.s.risk.max_qty_per_order), available_funds=equity - used))
+            if sig.side is Side.SHORT and not self.s.trading.allow_short:
+                row["sim_note"] = "設定不做空"
+            elif sig.code in late_pos or sig.code in late_pending:
+                row["sim_note"] = "已持有，不重複進場"
+            elif not d.ok:
+                row["sim_note"] = "資金不足" if d.rule == "funds" else d.reason
+            else:
+                row["sim_note"] = "之後沒有成交"
+                late_pending[sig.code] = (sig, d.qty, row)
+
+        def late_bar(bar: Bar) -> None:
+            """跟下面真正持倉同樣的順序：上一根留下的出場 → 進場 → 停損停利。"""
+            code, t = bar.code, bar.start.time()
+            if code in late_pos:
+                pos = late_pos[code][0]
+                if (code in late_exit or t >= self.t_flatten) and not locked(bar, pos.side):
+                    late_close(code, add_ticks(bar.open, -self.slip * pos.side.sign), bar.start,
+                               late_exit.get(code) or "強制平倉")
+            if code in late_pending:
+                sig, qty, row = late_pending.pop(code)
+                price = add_ticks(bar.open, self.slip * sig.side.sign)
+                slip = ticks_between(sig.price, price) * sig.side.sign
+                if t >= self.t_flatten:
+                    row["sim_note"] = "已過強制出場時間"
+                elif slip > self.s.risk.max_slippage_ticks:
+                    row["sim_note"] = f"開盤滑價 {slip} 檔"
+                else:
+                    row.pop("sim_note", None)
+                    late_pos[code] = (_Pos(code, sig.side, qty, price, bar.start, sig.stop, sig.target, sig.strategy,
+                                           self._cost(code, price, qty, Action.to_open(sig.side))), row)
+            if code in late_pos:
+                hit = None if locked(bar, late_pos[code][0].side) else self._intrabar_exit(late_pos[code][0], bar)
+                if hit:
+                    late_close(code, hit[0], bar.start, hit[1])
+
+        def late_after(bar: Bar) -> None:
+            """收棒後：策略出場條件與保本移停。"""
+            if bar.code not in late_pos:
+                return
+            pos = late_pos[bar.code][0]
+            strategy, view = engine.get(pos.strategy), _PosView(pos)
+            reason = strategy.exit_reason(view, bar, ctx)
+            if reason:
+                late_exit[bar.code] = reason
+            pos.stop = strategy.adjust_stop(view, bar, ctx) or pos.stop
 
         def locked(bar: Bar, side: Side) -> bool:
             lim = limits.get(bar.code)
@@ -187,6 +289,7 @@ class BacktestEngine:
             if code not in self.specs:
                 continue
             t = bar.start.time()
+            late_bar(bar)
             pos = positions.get(code)
             # 1. 上一根留下的出場
             if pos and (code in pending_exit or t >= self.t_flatten or halted_flatten) and not locked(bar, pos.side):
@@ -197,32 +300,31 @@ class BacktestEngine:
             # 2. 上一根留下的進場
             if code in pending_entry:
                 sig, qty = pending_entry.pop(code)
+                row = pending_row.pop(code)
+                row["status"] = "下一分鐘已不能進場"
                 if pos is None and self.t_entry <= t < self.t_exit_only and risk.can_enter:
                     price = add_ticks(bar.open, self.slip * sig.side.sign)
                     slip = ticks_between(sig.price, price) * sig.side.sign
                     if slip > self.s.risk.max_slippage_ticks:
                         res.rejected.append({"ts": bar.start.isoformat(), "code": code, "reason": f"開盤滑價 {slip} 檔"})
+                        row["status"] = f"沒進場：開盤滑價 {slip} 檔"
                         engine.signal_result(sig, False)
                     else:
                         positions[code] = _Pos(code, sig.side, qty, price, bar.start, sig.stop, sig.target,
                                                sig.strategy, self._cost(code, price, qty, Action.to_open(sig.side)))
                         risk.on_entry_filled()
+                        row.update(kind="entered", status="已進場")
                         pos = positions[code]
             # 3. K 棒內停損停利
             if pos and not locked(bar, pos.side):
-                long = pos.side is Side.LONG
-                hit_stop = bar.low <= pos.stop if long else bar.high >= pos.stop
-                hit_target = bar.high >= pos.target if long else bar.low <= pos.target
-                if hit_stop:
-                    worse = min(pos.stop, bar.open) if long else max(pos.stop, bar.open)
-                    close(pos, add_ticks(worse, -self.slip * pos.side.sign), bar.start, "停損")
-                    pos = None
-                elif hit_target:
-                    close(pos, pos.target, bar.start, "停利")
+                hit = self._intrabar_exit(pos, bar)
+                if hit:
+                    close(pos, hit[0], bar.start, hit[1])
                     pos = None
             # 4. 收棒後交給策略
             ctx._now = bar.start + timedelta(minutes=1)
             ctx.add(bar)
+            late_after(bar)
             out = engine.on_bar(bar, ctx, _PosView(pos) if pos else None)
             for c, reason in out.exits:
                 if c in positions:
@@ -232,20 +334,39 @@ class BacktestEngine:
                     positions[c].stop = new_stop
             for sig in out.signals:
                 now = ctx._now
+                row = {"ts": now.isoformat(), "code": code, "side": sig.side.value, "price": sig.price,
+                       "stop": sig.stop, "target": sig.target, "vol_ratio": sig.indicators.get("vol_ratio"),
+                       "kind": "blocked", "status": ""}
+                res.signals.append(row)
+                if sig.alert_only:
+                    row.update(kind="late", status="已過進場時間")
+                    late_signal(sig, row, now)
+                    continue
                 if sig.side is Side.SHORT and not self.s.trading.allow_short:
                     engine.signal_result(sig, False)
                     res.rejected.append({"ts": now.isoformat(), "code": code, "reason": "設定不做空"})
+                    row["status"] = "沒進場：設定不做空"
                     continue
+                equity, used = capital + realized, used_funds()
+                order_value = value(code, sig.price, self.s.risk.max_qty_per_order)
                 decision = risk.check_entry(EntryContext(
                     now=now, phase_allows_entry=self.t_entry <= now.time() < self.t_exit_only,
                     open_positions=len(positions) + len(pending_entry), has_position_in_code=code in positions,
                     has_working_entry=code in pending_entry,
-                    volume_5m=ctx.volume_since(code, now - timedelta(minutes=5)), code=code))
+                    volume_5m=ctx.volume_since(code, now - timedelta(minutes=5)), code=code,
+                    margin_usage_pct=100.0 * used / equity if equity > 0 else 100.0,
+                    order_value=order_value, available_funds=equity - used))
                 engine.signal_result(sig, decision.ok)
                 if decision.ok:
                     pending_entry[code] = (sig, decision.qty)
+                    row["status"] = "沒進場：之後沒有成交"
+                    pending_row[code] = row
                 else:
-                    res.rejected.append({"ts": now.isoformat(), "code": code, "reason": decision.reason})
+                    item = {"ts": now.isoformat(), "code": code, "reason": decision.reason}
+                    if decision.rule == "funds":
+                        item.update(funds=True, value=round(order_value), over_capital=order_value > capital)
+                    res.rejected.append(item)
+                    row["status"] = "沒進場：" + ("資金不足" if decision.rule == "funds" else decision.reason)
             # 5. 單日虧損上限（含未實現）
             last_close[code] = bar.close
             unreal = sum((last_close.get(p.code, p.entry_price) - p.entry_price) * p.qty * p.side.sign
@@ -259,6 +380,8 @@ class BacktestEngine:
         for code, pos in list(positions.items()):
             b = last[code]
             close(pos, add_ticks(b.close, -self.slip * pos.side.sign), b.start, "資料結束")
+        for code, (pos, _) in list(late_pos.items()):
+            late_close(code, add_ticks(last[code].close, -self.slip * pos.side.sign), last[code].start, "資料結束")
 
 
 class _PosView:

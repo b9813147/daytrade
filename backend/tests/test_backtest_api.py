@@ -297,7 +297,7 @@ def test_backtest_env_overrides_only_affect_copy(settings):
     assert settings.risk.max_open_positions == 3 and settings.schedule.flatten_1 == "13:15"   # 原設定沒被改
     for bad in ({"risk": {"max_open_positions": 0}}, {"risk": {"max_stops_per_code": -1}},
                 {"risk": {"max_qty_per_order": 5}}, {"schedule": {"flatten_1": "13:40"}},
-                {"schedule": {"exit_only": "13:20"}}, {"oops": {}}):
+                {"schedule": {"exit_only": "13:20"}}, {"trading": {"capital_twd": 0}}, {"oops": {}}):
         with pytest.raises(service.BacktestError):
             service.apply_params(settings, {}, None, bad)
 
@@ -452,3 +452,100 @@ def test_watchlist_backtest_first_day_has_prev_close():
     bars, prevs, _ = multi.prepare("watchlist", d1, d1, FakeCache(), codes=["1111"])
     assert list(bars) == [d1]                                  # 前一天只拿來算漲跌停，不會被回測
     assert prevs == {d1: {"1111": 9.5}}
+
+
+def _funds_run(settings, capital, codes=("AAAR1",)):
+    """一張 50 萬左右（500 元 × 1000 股）的股票，每檔同時突破。"""
+    from backtest import service
+    settings.risk.max_margin_usage_pct = 100
+    cfg = service.apply_params(settings, {}, None, {"trading": {"capital_twd": str(capital)}})
+    specs = {c: ContractSpec(c, multiplier=1000) for c in codes}
+    bars = sorted((b for c in codes for b in make_day(c, DAY)), key=lambda b: (b.start, b.code))
+    res = BacktestEngine(cfg, specs).run({DAY: bars})
+    trades = [vars(t) for t in res.trades]
+    return res, service._payload({}, trades, res.days, res.rejected, {}, res.signals)
+
+
+def test_backtest_skips_stock_over_capital(settings):
+    res, out = _funds_run(settings, 400_000)
+    assert not res.trades
+    short = out["short_of_funds"]
+    assert [(x["code"], x["days"], x["over_capital"]) for x in short] == [("AAAR1", 1, True)] and short[0]["value"] > 400_000
+    assert out["rejected_reasons"][0]["reason"] == "資金不足"
+    res, out = _funds_run(settings, 600_000)
+    assert len(res.trades) == 1 and not out["short_of_funds"]
+
+
+def test_backtest_funds_shared_by_simultaneous_signals(settings):
+    res, out = _funds_run(settings, 800_000, ("AAAR1", "BBBR1"))        # 夠買一檔，不夠兩檔
+    first = res.trades[0]
+    assert first.code == "AAAR1"
+    blocked = [r for r in res.rejected if r.get("funds")]
+    assert blocked and blocked[0]["code"] == "BBBR1" and not blocked[0]["over_capital"]
+    assert all(t.entry_ts >= first.exit_ts for t in res.trades if t.code == "BBBR1")
+    res, _ = _funds_run(settings, 1_200_000, ("AAAR1", "BBBR1"))
+    assert {t.code for t in res.trades} == {"AAAR1", "BBBR1"}
+
+
+def test_short_of_funds_counts_each_day_once():
+    from backtest.service import _short_of_funds
+    r = lambda c, ts, v=600: {"code": c, "ts": ts, "reason": "", "funds": True, "value": v, "over_capital": False}  # noqa: E731
+    rows = [r("A", "2027-01-05T09:12"), r("A", "2027-01-05T09:13", 610), r("A", "2027-01-06T09:12"),
+            r("B", "2027-01-05T09:12"), {"code": "C", "ts": "2027-01-05T09:12", "reason": "時段"}]
+    out = _short_of_funds(rows, [{"code": "B", "trade_date": "2027-01-05"}])
+    assert [(x["code"], x["days"]) for x in out] == [("A", 2)]
+
+
+def _late_day():
+    """09:00-09:14 區間 498-502；09:40 帶量跌破、回到區間、10:10 再帶量跌破。"""
+    bars, price = [], 500.0
+    for m in range(0, 120):
+        c = 497.0 if 40 <= m < 50 or m >= 70 else 500.0
+        bars.append(bar("AAAR1", 9 + m // 60, m % 60, price, max(price, c) + (2 if m < 15 else 0),
+                        min(price, c) - (2 if m < 15 else 0), c, 40 if m in (40, 42, 70) else 10))
+        price = c
+    return bars
+
+
+def test_signals_after_last_entry_are_listed_not_traded(settings):
+    from backtest import service
+    p = settings.strategies[0].params
+    p.update(last_entry="09:21", vol_mult=1.5)
+    specs = {"AAAR1": ContractSpec("AAAR1", multiplier=100)}
+    res = BacktestEngine(settings, specs).run({DAY: _late_day()})
+    assert not res.trades and not res.rejected
+    assert [(s["ts"][11:16], s["kind"], s["side"]) for s in res.signals] == [("09:41", "late", "short"), ("10:11", "late", "short")]
+    out = service._payload({}, [], res.days, res.rejected, {}, res.signals)
+    assert len(out["signals"]) == 2
+    p["alert_until"] = "10:00"
+    assert len(BacktestEngine(settings, specs).run({DAY: _late_day()}).signals) == 1
+    p["alert_until"] = "09:00"
+    assert not BacktestEngine(settings, specs).run({DAY: _late_day()}).signals
+
+
+def test_signal_list_marks_entered_and_merges_blocked(settings):
+    res, out = _funds_run(settings, 600_000)
+    assert [s["kind"] for s in out["signals"] if s["kind"] != "late"] == ["entered"]
+    from backtest.service import _merge_signals
+    r = {"code": "A", "ts": "2027-01-05T09:12", "kind": "blocked", "status": "沒進場：資金不足"}
+    m = _merge_signals([r, {**r, "ts": "2027-01-05T09:13"}, {**r, "ts": "2027-01-06T09:12"}])
+    assert [x["times"] for x in m] == [2, 1]
+
+
+def test_late_signals_simulated_with_same_rules_but_kept_apart(settings):
+    from backtest import service
+    settings.risk.max_margin_usage_pct = 100
+    bars = make_day("AAAR1", DAY)                                       # 09:15 突破 → 09:16 進場
+    spec = {"AAAR1": ContractSpec("AAAR1", multiplier=100)}
+    real = BacktestEngine(settings, spec).run({DAY: bars}).trades[0]
+    settings.strategies[0].params["last_entry"] = "09:10"               # 同一個訊號改成「過了進場時間」
+    res = BacktestEngine(settings, spec).run({DAY: bars})
+    assert not res.trades
+    sim = res.signals[0]["sim"]
+    assert [sim[k] for k in ("entry_ts", "entry_price", "exit_ts", "exit_price", "net", "exit_reason")] == \
+        [getattr(real, k) for k in ("entry_ts", "entry_price", "exit_ts", "exit_price", "net", "exit_reason")]
+    out = service._payload({}, [], res.days, res.rejected, {}, res.signals)
+    assert out["late"]["net"] == round(sum(s["sim"]["net"] for s in res.signals if s.get("sim"))) and out["daily"][0]["net"] == 0
+    settings.trading.capital_twd = 40_000                               # 一筆約 5 萬，買不起就不模擬
+    res = BacktestEngine(settings, spec).run({DAY: bars})
+    assert not any(s.get("sim") for s in res.signals) and res.signals[0]["sim_note"] == "資金不足"

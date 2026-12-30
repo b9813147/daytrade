@@ -98,7 +98,7 @@
         </div>
         <div class="strategy">
           <div class="row">
-            <strong>風控／成本／時間</strong>
+            <strong>資金／風控／成本／時間</strong>
             <button class="btn small" @click="resetEnv">還原</button>
           </div>
           <template v-for="(fields, sec) in env" :key="sec">
@@ -154,21 +154,26 @@
       <div class="card">
         <EquityChart v-if="daily.length" :daily="daily" :split="result.meta?.split" />
         <div v-else class="empty">沒有資料</div>
-        <div v-if="daily.length" class="small muted">點曲線可以看每一天<span v-if="result.meta?.split">　虛線：切分日</span></div>
+        <div v-if="daily.length" class="small muted">點曲線可以看每一天<span v-if="hasSplit">　虛線：切分日</span></div>
       </div>
 
       <h2>每日淨損益</h2>
       <div class="card">
-        <svg v-if="daily.length" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" aria-label="回測每日淨損益">
-          <line :x1="0" :x2="W" :y1="zero" :y2="zero" class="axis-line" />
-          <line v-if="splitX !== null" :x1="splitX" :x2="splitX" y1="0" :y2="H" class="split-line" />
-          <rect v-for="(d, i) in daily" :key="d.trade_date" :x="i * bw + bw * 0.1" :width="Math.max(1, bw * 0.8)"
-                :y="d.net >= 0 ? y(d.net) : zero" :height="Math.abs(y(d.net) - zero)"
-                :class="d.net >= 0 ? 'u' : 'd'"><title>{{ d.trade_date }} {{ money(d.net) }}（{{ d.trades }} 筆）</title></rect>
-        </svg>
+        <DailyBars v-if="daily.length" :daily="daily" :split="result.meta?.split" />
         <div v-else class="empty">沒有資料</div>
-        <div class="small muted">紅賺綠賠<span v-if="splitX !== null">　虛線：切分日</span></div>
+        <div class="small muted">紅賺綠賠，點長條可以看當天<span v-if="hasSplit">　虛線：切分日</span></div>
       </div>
+
+      <template v-if="result.short_of_funds?.length">
+        <h2>資金不足、沒進場（{{ result.short_of_funds.length }} 檔）</h2>
+        <div class="card list small">
+          <p class="muted">有訊號，但資金 {{ money(result.meta.env.trading.capital_twd, false) }} 元不夠，沒有算進損益</p>
+          <div v-for="r in result.short_of_funds" :key="r.code" class="item">
+            <span><strong>{{ nameCode(r.code) }}</strong><span class="muted">　{{ r.over_capital ? '一張就超過總資金' : '資金被其他持倉占用' }}</span></span>
+            <span class="num muted">{{ money(r.value, false) }} 元・{{ r.days }} 天</span>
+          </div>
+        </div>
+      </template>
 
       <template v-if="result.rejected">
         <h2>被風控擋下的訊號（{{ result.rejected }} 個）</h2>
@@ -189,6 +194,46 @@
               <span v-for="(codes, k) in per" :key="k"><b>{{ opt?.screener_kinds?.[k] || k }}</b> {{ codes.map(nameCode).join('、') || '—' }}　</span>
             </div>
           </details>
+        </div>
+      </template>
+
+      <template v-if="result.signals">
+        <h2>所有訊號（{{ result.signals.length }} 個）</h2>
+        <div class="card">
+          <div class="chips" role="group" aria-label="篩選訊號">
+            <button v-for="k in sigKinds" :key="k.key" class="btn small" :class="{ primary: sigKind === k.key }"
+                    :aria-pressed="sigKind === k.key" @click="sigKind = k.key">{{ k.label }} {{ k.count }}</button>
+          </div>
+          <div v-if="result.late?.trades || result.late?.skipped?.length" class="late">
+            <div class="row"><span>過了進場時間的訊號，如果也進場</span><span class="num v" :class="pnlClass(result.late.net)">{{ money(result.late.net) }}</span></div>
+            <div class="small muted">{{ result.late.trades }} 筆，賺 {{ result.late.wins }}、賠 {{ result.late.trades - result.late.wins }}<template v-if="result.late.net_without_best3 != null">；扣掉最好 3 天 <span class="num" :class="pnlClass(result.late.net_without_best3)">{{ money(result.late.net_without_best3) }}</span></template></div>
+            <div v-if="result.late.skipped.length" class="small muted">沒算：{{ result.late.skipped.map((x) => `${x.reason} ${x.count} 個`).join('、') }}</div>
+            <div class="small muted">用同樣的停損停利、出場時間、成本和資金模擬，沒有算進上面的回測成績</div>
+          </div>
+          <p class="small muted tip">點一個可以看當天走勢</p>
+          <div v-for="g in shownSignals" :key="sigKey(g)" class="trade">
+            <button class="tbtn" :aria-expanded="opened === sigKey(g)" @click="toggleChart(sigKey(g), g.code, g.ts.slice(0, 10))">
+              <span>
+                <strong>{{ names[g.code] || g.code }}</strong> <span v-if="names[g.code]" class="small muted">{{ g.code }}</span>
+                <span class="small muted num"><br />{{ g.ts.slice(5, 10) }} {{ g.ts.slice(11, 16) }}<template v-if="g.vol_ratio">　量 {{ g.vol_ratio }} 倍</template>　{{ g.status }}<template v-if="g.times > 1">（{{ g.times }} 次）</template>
+                  <template v-if="g.sim"><br />模擬 {{ g.sim.entry_ts.slice(11, 16) }}～{{ g.sim.exit_ts.slice(11, 16) }}　{{ g.sim.entry_price }}→{{ g.sim.exit_price }}　{{ g.sim.exit_reason }}</template>
+                  <template v-else-if="g.sim_note"><br />沒模擬：{{ g.sim_note }}</template></span>
+              </span>
+              <span class="num sr"><span :class="g.side === 'long' ? 'up' : 'down'">{{ g.side === 'long' ? '多' : '空' }} {{ g.price }}</span><span v-if="g.sim" :class="pnlClass(g.sim.net)"><br />{{ money(g.sim.net) }}</span></span>
+              <span class="muted arrow" aria-hidden="true">{{ opened === sigKey(g) ? '▾' : '▸' }}</span>
+            </button>
+            <div v-if="opened === sigKey(g)" class="tchart">
+              <div v-if="chart.loading" class="empty">載入走勢中…</div>
+              <p v-else-if="chart.error" class="error">{{ chart.error }}</p>
+              <template v-else>
+                <PriceChart :code="g.code" :bars="chart.bars" :or-high="chart.or_high ?? undefined" :or-low="chart.or_low ?? undefined"
+                            :signals="g.sim ? [] : [{ ...g, id: sigKey(g) }]" :trade="g.sim" full-day :label="`${names[g.code] || g.code} ${g.ts.slice(0, 10)} 走勢`" empty-text="沒有這天的 K 棒" />
+                <div class="small muted">{{ g.sim ? '白點：模擬進場　青點：模擬出場' : '三角形：訊號' }}　橘線：均價線　虛線：開盤區間　下方：成交量</div>
+              </template>
+            </div>
+          </div>
+          <div v-if="!sigList.length" class="empty">沒有這類訊號</div>
+          <button v-if="sigList.length > shownSignals.length" class="btn wide" @click="sigAll = true">顯示全部 {{ sigList.length }} 個</button>
         </div>
       </template>
 
@@ -242,13 +287,15 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import DailyBars from '../components/DailyBars.vue'
 import EquityChart from '../components/EquityChart.vue'
 import PriceChart from '../components/PriceChart.vue'
 import { api, money, pnlClass } from '../store.js'
 import { paramInputLabel } from '../strategyParams.js'
 
-const envSections = { risk: '風控', costs: '成本', schedule: '時間' }
+const envSections = { trading: '資金', risk: '風控', costs: '成本', schedule: '時間' }
 const envLabels = {
+  capital_twd: '投入資金（元）',
   max_open_positions: '同時持倉檔數', max_trades_per_day: '單日最大交易次數', max_stops_per_code: '同標的單日停損次數',
   max_daily_loss_pct: '單日最大虧損 %（0 = 不限）', max_consecutive_losses: '連續虧損次數（0 = 不暫停）',
   pause_minutes: '連續虧損暫停分鐘', min_volume_5m: '近 5 分鐘成交量下限（張）', max_slippage_ticks: '進場最大滑價（檔）',
@@ -289,7 +336,6 @@ const elapsed = ref(0)
 const result = ref(null)
 const part = ref('all')
 const showAll = ref(false)
-const W = 640, H = 220
 
 const file = computed(() => opt.value?.files.find((f) => f.name === form.file))
 
@@ -445,39 +491,40 @@ const cards = computed(() => [
 ])
 
 const daily = computed(() => result.value?.daily || [])
-const ext = computed(() => {
-  const vals = [...daily.value.map((d) => d.net), 0]
-  return [Math.min(...vals), Math.max(...vals)]
-})
-const y = (v) => 10 + (H - 20) * (1 - (v - ext.value[0]) / ((ext.value[1] - ext.value[0]) || 1))
-const zero = computed(() => y(0))
-const bw = computed(() => W / Math.max(1, daily.value.length))
-const splitX = computed(() => {
-  const s = result.value?.meta?.split
-  if (!s) return null
-  const i = daily.value.findIndex((d) => d.trade_date > s)
-  return i <= 0 ? null : i * bw.value
-})
 
 // ---- 名稱、單筆走勢 ----
 const names = computed(() => result.value?.names || {})
+// 切分日前後都有資料，圖上才會有虛線
+const hasSplit = computed(() => {
+  const s = result.value?.meta?.split
+  return !!s && daily.value.some((d) => d.trade_date <= s) && daily.value.some((d) => d.trade_date > s)
+})
 const nameCode = (c) => (names.value[c] ? `${names.value[c]} ${c}` : c)
 const tradeKey = (t) => `${t.code}-${t.entry_ts}`
 const opened = ref('')
 const chart = ref({ bars: [] })
-watch(result, () => { opened.value = '' })
-async function toggleTrade(t) {
-  const k = tradeKey(t)
+watch(result, () => { opened.value = ''; sigKind.value = 'all'; sigAll.value = false })
+const toggleTrade = (t) => toggleChart(tradeKey(t), t.code, t.trade_date)
+async function toggleChart(k, code, day) {
   if (opened.value === k) { opened.value = ''; return }
   opened.value = k
   chart.value = { bars: [], loading: true }
   let next
   try {
-    const q = new URLSearchParams({ code: t.code, day: t.trade_date, report: result.value.meta?.report || '' })
+    const q = new URLSearchParams({ code, day, report: result.value.meta?.report || '' })
     next = await api(`/api/backtest/chart?${q}`)
   } catch (e) { next = { bars: [], error: e.message } }
   if (opened.value === k) chart.value = next          // 等待時已經點了別筆就不要蓋掉
 }
+
+// ---- 所有訊號 ----
+const sigKind = ref('all')
+const sigAll = ref(false)
+const sigKey = (g) => `sig-${g.code}-${g.ts}`
+const sigKinds = computed(() => [['all', '全部'], ['entered', '已進場'], ['blocked', '沒進場'], ['late', '過了進場時間']]
+  .map(([key, label]) => ({ key, label, count: (result.value?.signals || []).filter((g) => key === 'all' || g.kind === key).length })))
+const sigList = computed(() => (result.value?.signals || []).filter((g) => sigKind.value === 'all' || g.kind === sigKind.value).reverse())
+const shownSignals = computed(() => (sigAll.value ? sigList.value : sigList.value.slice(0, 30)))
 
 const shownTrades = computed(() => {
   const t = [...(result.value?.trades || [])].reverse()           // 新的在上面
@@ -516,11 +563,6 @@ onBeforeUnmount(() => clearInterval(tick))
 .v { font-size: 18px; margin-top: 4px; }
 .compare .row { padding: 4px 0; }
 .compare .row > span:first-child { width: 4em; }
-.chart { width: 100%; height: auto; }
-.axis-line { stroke: #2d333b; }
-.split-line { stroke: var(--warn); stroke-dasharray: 4 4; opacity: .7; }
-.u { fill: var(--up); }
-.d { fill: var(--down); }
 .tip { margin: 0 0 4px; }
 .trade { border-bottom: 1px solid var(--line); }
 .trade:last-of-type { border-bottom: none; }
@@ -530,4 +572,8 @@ onBeforeUnmount(() => clearInterval(tick))
 .report { width: 100%; background: none; border: none; border-bottom: 1px solid var(--line); text-align: left; }
 .report.active { background: #11161c; }
 .report .r { text-align: right; }
+.late { background: rgba(255,255,255,.04); border-radius: 10px; padding: 10px 12px; margin: 8px 0; line-height: 1.6; }
+.late .v { font-size: 18px; }
+.sr { text-align: right; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 </style>

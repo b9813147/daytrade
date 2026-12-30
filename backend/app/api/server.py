@@ -45,7 +45,11 @@ def _day(value: Optional[str], trader: Trader) -> date:
 
 def performance(trader: Trader, days: int) -> Dict[str, Any]:
     since = trader.clock.now().date() - timedelta(days=days)
-    return {"daily": trader.store.daily_pnl(since), "summary": summarize(trader.store.trades(since=since))}
+    trades = trader.store.trades(since=since)
+    names = trader.store.contract_names()
+    return {"daily": trader.store.daily_pnl(since), "summary": summarize(trades), "trades": trades,
+            "names": {c: names[c] for c in {t["code"] for t in trades} if c in names},
+            "mode": "simulation" if trader.broker.is_simulation else "live"}
 
 
 def create_app(trader: Trader, auth: Auth, cors_origins=()) -> FastAPI:

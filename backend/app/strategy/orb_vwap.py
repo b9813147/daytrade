@@ -14,6 +14,9 @@ stop_buffer_pct=3、stop_pct=3、take_profit_pct=5、min_reward_risk=1.5、break
 對應 stocksell 的 structural_stop_buffer_pct / stop_loss_pct / take_profit_pct /
 min_reward_risk_ratio / ratchet（take_profit_pct × ratchet_trigger_ratio）。
 
+過了 last_entry 之後到 alert_until 之前，條件成立仍然會出訊號，但標成 alert_only：只通知、不下單，
+也不占進場次數。同一次跌破（突破）只通知一次，價格回到開盤區間內再跌破才會再通知。
+
 這是驗證整套流程用的第一個策略，參數未經最佳化，上線前請先回測。
 """
 from __future__ import annotations
@@ -39,6 +42,7 @@ class _CodeState:
         self.or_done = False
         self.history_ready = False
         self.entries = 0
+        self.signaled = False           # 目前這次跌破／突破已經出過訊號
         self.vols: Deque[int] = deque(maxlen=lookback)
 
 
@@ -59,6 +63,7 @@ class OrbVwapStrategy(Strategy):
         "vwap_exit_buffer_pct": 0.2,
         "min_range_ticks": 3,
         "last_entry": "12:30",
+        "alert_until": "13:25",         # last_entry 之後只通知不下單，到這個時間為止；早於 last_entry = 不通知
         "allow_long": True,
         "allow_short": True,
         "max_entries_per_code": 1,
@@ -98,9 +103,12 @@ class OrbVwapStrategy(Strategy):
         st.or_done = True
         avg_vol = (sum(st.vols) / len(st.vols)) if st.vols else 0.0
         st.vols.append(bar.volume)
-        if has_position or st.entries >= int(p["max_entries_per_code"]):
+        if st.or_low <= bar.close <= st.or_high:
+            st.signaled = False
+        late = bar.start.time() >= _t(p["last_entry"])
+        if has_position or (late and (st.signaled or bar.start.time() >= _t(p["alert_until"]))):
             return None
-        if bar.start.time() >= _t(p["last_entry"]):
+        if not late and st.entries >= int(p["max_entries_per_code"]):
             return None
         if ticks_between(st.or_low, st.or_high) < int(p["min_range_ticks"]):
             return None
@@ -141,7 +149,9 @@ class OrbVwapStrategy(Strategy):
         min_rr = float(p["min_reward_risk"])
         if min_rr > 0 and risk > 0 and reward / risk < min_rr:
             return None                 # 離漲跌停太近，獲利空間不夠；之後的 K 棒還可以再判斷
-        st.entries += 1
+        st.signaled = True
+        if not late:
+            st.entries += 1
         return Signal(
             id=f"{bar.code}-{bar.start:%Y%m%d%H%M}-{self.name}", ts=bar.start + timedelta(minutes=1),
             strategy=self.name, code=bar.code, side=side, price=entry, stop=stop, target=target,
@@ -150,6 +160,7 @@ class OrbVwapStrategy(Strategy):
             indicators={"or_high": st.or_high, "or_low": st.or_low, "vwap": round(vwap, 2),
                         "volume": bar.volume, "avg_volume": round(avg_vol, 1),
                         "vol_ratio": round(bar.volume / avg_vol, 2)},
+            alert_only=late,
         )
 
     @staticmethod
@@ -179,7 +190,7 @@ class OrbVwapStrategy(Strategy):
         return None
 
     def on_signal_result(self, signal: Signal, accepted: bool) -> None:
-        if not accepted:
+        if not accepted and not signal.alert_only:
             st = self._states.get(signal.code)
             if st is not None and st.entries > 0:
                 st.entries -= 1
@@ -189,6 +200,8 @@ class OrbVwapStrategy(Strategy):
         if st is None or not st.or_done or not st.history_ready or price is None \
                 or st.entries >= int(self.params["max_entries_per_code"]):
             return 0.0
+        if ctx.now().time() >= _t(self.params["last_entry"]):
+            return 0.0                  # 已經過了最後進場時間
         width = st.or_high - st.or_low
         if width <= 0:
             return 0.0
@@ -244,5 +257,9 @@ class OrbVwapStrategy(Strategy):
                     st.vols.append(bar.volume)
                 elif st.or_high is not None:
                     st.or_done = True
+                    if st.or_low <= bar.close <= st.or_high:
+                        st.signaled = False
+                    elif st.vols and bar.volume >= float(self.params["vol_mult"]) * sum(st.vols) / len(st.vols):
+                        st.signaled = True      # 重啟前應該已經通知過，不要再通知一次
                     st.vols.append(bar.volume)
             st.history_ready = history_ready_codes is not None and code in history_ready_codes

@@ -166,6 +166,7 @@ def _cast(value: Any, default: Any, label: str) -> Any:
 
 # 回測頁可以另外調整的風控／成本／時間（只影響回測，不改實盤）
 ENV_FIELDS: Dict[str, List[str]] = {
+    "trading": ["capital_twd"],
     "risk": ["max_open_positions", "max_trades_per_day", "max_stops_per_code", "max_daily_loss_pct",
              "max_consecutive_losses", "pause_minutes", "min_volume_5m", "max_slippage_ticks"],
     "costs": ["fee_discount", "fee_min", "slippage_ticks_backtest"],
@@ -190,7 +191,7 @@ def _apply_env(s: Settings, env: Optional[Dict[str, Dict[str, Any]]]) -> None:
                 raise BacktestError(f"{sec} 沒有可以在回測調整的 {k}")
             new = _cast(v, getattr(obj, k), k)
             if isinstance(new, (int, float)) and not isinstance(new, bool):
-                if new < 0 or (new == 0 and sec == "risk" and k not in ENV_ZERO_OK):
+                if new < 0 or (new == 0 and sec in ("risk", "trading") and k not in ENV_ZERO_OK):
                     raise BacktestError(f"{k} 的值 {v} 不對")
             setattr(obj, k, new)
     sch = s.schedule
@@ -223,16 +224,63 @@ def apply_params(settings: Settings, overrides: Optional[Dict[str, Dict[str, Any
 
 
 # ---- 回測 ----
+def _late_summary(signals: List[Dict]) -> Dict[str, Any]:
+    """過了進場時間的訊號，如果照同樣規則進場的合計。沒進場的依原因計數。"""
+    nets = [s["sim"]["net"] for s in signals if s.get("sim")]
+    skipped = Counter(re.sub(r"[\d.,]+", "N", s["sim_note"]) for s in signals if s.get("sim_note") and not s.get("sim"))
+    by_day: Dict[str, float] = {}
+    for s in signals:
+        if s.get("sim"):
+            by_day[s["ts"][:10]] = by_day.get(s["ts"][:10], 0.0) + s["sim"]["net"]
+    return {"trades": len(nets), "wins": sum(n > 0 for n in nets), "net": round(sum(nets)),
+            "net_without_best3": round(sum(sorted(by_day.values(), reverse=True)[3:])) if len(by_day) > 3 else None,
+            "skipped": [{"reason": k, "count": v} for k, v in skipped.most_common()]}
+
+
+def _merge_signals(signals: List[Dict]) -> List[Dict[str, Any]]:
+    """同一檔同一天因為同樣原因連續被擋（每根 K 棒都會再試一次），合併成一筆並記次數。"""
+    out: List[Dict[str, Any]] = []
+    blocked: Dict[tuple, Dict[str, Any]] = {}
+    for s in signals:
+        key = (s["code"], s["ts"][:10], re.sub(r"[\d.,]+", "N", s["status"]))
+        if s["kind"] == "blocked" and key in blocked:
+            blocked[key]["times"] += 1
+            continue
+        item = {**s, "times": 1}
+        if s["kind"] == "blocked":
+            blocked[key] = item
+        out.append(item)
+    return out
+
+
+def _short_of_funds(rejected: List[Dict], trades: List[Dict]) -> List[Dict[str, Any]]:
+    """有訊號但資金不足的股票。同一檔一天可能連續好幾根 K 棒都有訊號，只算一次；當天後來有進場的不算。"""
+    traded = {(t["code"], t["trade_date"]) for t in trades}
+    out: Dict[str, Dict[str, Any]] = {}
+    seen = set()
+    for r in rejected:
+        key = (r["code"], r["ts"][:10])
+        if not r.get("funds") or key in seen or key in traded:
+            continue
+        seen.add(key)
+        item = out.setdefault(r["code"], {"code": r["code"], "days": 0, "value": 0, "over_capital": False, "first": r["ts"]})
+        item["days"] += 1
+        item["value"] = max(item["value"], r["value"])
+        item["over_capital"] = item["over_capital"] or r["over_capital"]
+    return sorted(out.values(), key=lambda x: (-x["days"], -x["value"]))
+
+
 def _payload(summary: Dict, trades: List[Dict], days: List[str], rejected: List[Dict],
-             meta: Dict[str, Any]) -> Dict[str, Any]:
+             meta: Dict[str, Any], signals: Optional[List[Dict]] = None) -> Dict[str, Any]:
     by_day: Dict[str, Dict[str, float]] = {d: {"net": 0.0, "trades": 0} for d in days}
     for t in trades:
         d = by_day.setdefault(t["trade_date"], {"net": 0.0, "trades": 0})
         d["net"] += float(t["net"])
         d["trades"] += 1
     daily = [{"trade_date": k, "net": round(v["net"]), "trades": v["trades"]} for k, v in sorted(by_day.items())]
-    reasons = Counter(re.sub(r"[\d.]+", "N", r.get("reason", "")) for r in rejected)
+    reasons = Counter("資金不足" if r.get("funds") else re.sub(r"[\d.]+", "N", r.get("reason", "")) for r in rejected)
     return {"meta": meta, "summary": summary, "days": len(days), "daily": daily, "trades": trades,
+            "signals": _merge_signals(signals or []), "late": _late_summary(signals or []), "short_of_funds": _short_of_funds(rejected, trades),
             "rejected": len(rejected), "rejected_reasons": [{"reason": k, "count": v} for k, v in reasons.most_common(10)]}
 
 
@@ -286,7 +334,7 @@ def run_loaded(cfg: Settings, bars, label: str, split_day: Optional[date], mult_
     }
     out = out_dir or reports_dir(settings) / f"backtest-{created:%Y%m%d-%H%M%S-%f}"
     write_report(res, summary, out)
-    payload = _payload(summary, [asdict(t) for t in res.trades], res.days, res.rejected, meta)
+    payload = _payload(summary, [asdict(t) for t in res.trades], res.days, res.rejected, meta, res.signals)
     payload["meta"]["report"] = out.name
     (out / "result.json").write_text(json.dumps({k: v for k, v in payload.items() if k != "trades"},
                                                 ensure_ascii=False, indent=2), encoding="utf-8")

@@ -14,6 +14,7 @@ class LocalSimulationBroker(Broker, BrokerListener):
     """行情由 data_broker 提供，委託、成交、持倉與帳務完全在本機模擬。"""
 
     name = "local-sim"
+    margin_is_local = True
 
     def __init__(self, data_broker: Broker, clock: Clock, capital: float = 1_000_000,
                  specs: Optional[Dict[str, ContractSpec]] = None):

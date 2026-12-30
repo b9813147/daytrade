@@ -76,6 +76,7 @@ class BrokerListener:
 
 class Broker(ABC):
     name = "broker"
+    margin_is_local = False              # True：margin() 在本機算，不用連線，下單前可以隨時查最新的
 
     def __init__(self):
         self.listener: BrokerListener = BrokerListener()

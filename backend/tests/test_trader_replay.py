@@ -270,3 +270,78 @@ def test_failed_contract_refresh_retries_without_blocking(settings, store, monke
     monkeypatch.setattr(broker, "refresh_contracts", boom)
     trader = run(settings, store, flat_ticks())
     assert len(calls) == 3 and trader.specs["AAAR1"].reference == 500.0
+
+
+def test_after_close_no_leftover_warnings(settings, store):
+    """13:25 起沒有逐筆成交是正常的；收盤後不留警示、不算接近條件，盤後交易也不會出錯。"""
+    seen = {}
+
+    async def snap(trader, _):
+        s = trader.snapshot()
+        seen[trader.clock.now().strftime("%H:%M")] = (s["risk"]["state"], dict(s["risk"]["blocks"]), s["quotes_expected"],
+                                                      s["funnel"]["near"])
+    ticks = [t for t in flat_ticks(end=time(13, 25))] + [Tick("AAAR1", at(13, 30), 500.0, 5)]
+    trader = run(settings, store, ticks, hooks={at(h, m): snap for h, m in ((13, 24), (13, 27), (13, 33), (13, 45))})
+    assert not any(e["rule"] == "stale" for e in store.risk_events(DAY))
+    assert seen["13:24"][2] is True and seen["13:27"][2] is False
+    assert all(not v[1] and v[3] == 0 for v in seen.values())
+    assert seen["13:45"][0] == "normal"
+    n = len(store.bars("AAAR1", DAY))
+    asyncio.run(trader._handle("tick", Tick("AAAR1", at(14, 31), 500.0, 9)))        # 盤後定價交易
+    assert len(store.bars("AAAR1", DAY)) == n and trader.feed.last_tick_at == at(13, 30)
+
+
+def test_real_outage_warning_is_cleared_after_close(settings, store):
+    trader = run(settings, store, flat_ticks(end=time(13, 10)) + [Tick("AAAR1", at(13, 44), 500.0, 1)])
+    assert any(e["rule"] == "stale" for e in store.risk_events(DAY))    # 盤中真的斷線仍然要警示
+    assert "stale" not in trader.risk.blocks
+
+
+def test_late_signal_notifies_without_order(settings, store):
+    """過了最後進場時間：要存、要通知、要出現在總覽，但不能有任何委託。"""
+    settings.strategies[0].params["last_entry"] = "09:16"
+    ticks = []
+    for m in range(0, 90):
+        price, vol = (497.0, 40) if m in (40, 41) else (500.0, 10)
+        if m < 15:
+            price = 500.0 + (2 if m % 2 else -2)
+        ticks += [Tick("AAAR1", at(9, 0) + timedelta(minutes=m, seconds=s), price, vol) for s in (1, 20, 40)]
+    trader = run(settings, store, ticks)
+    rows = store.signals(DAY)
+    assert len(rows) == 1 and rows[0]["risk_ok"] in (0, False) and "只通知不下單" in rows[0]["risk_reason"]
+    assert not store.orders(DAY) and not store.trades(DAY)
+    assert sum("只通知，不下單" in t for t in trader.notifier.sent_log) == 1
+    assert trader.snapshot()["signals"][0]["code"] == "AAAR1"
+
+
+def _two_breakouts(settings, store, capital):
+    """兩檔（一筆各約 5 萬）在同一分鐘帶量突破，中間來不及等 60 秒一次的對帳。"""
+    settings.trading.capital_twd = capital
+    settings.risk.max_margin_usage_pct = 100
+    ticks = []
+    for m in range(0, 60):
+        price, vol = (506.0, 40) if m >= 20 else (500.0 + (2 if m % 2 else -2), 10)
+        for s in range(1, 60, 5):
+            ticks += [Tick(c, at(9, 0) + timedelta(minutes=m, seconds=s), price, vol) for c in ("AAAR1", "BBBR1")]
+    run(settings, store, ticks)
+    return sorted((r["code"], bool(r["risk_ok"]), r["risk_reason"]) for r in store.signals(DAY) if r["ts"][11:16] == "09:21")
+
+
+def test_simultaneous_signals_cannot_exceed_funds(settings, store):
+    rows = _two_breakouts(settings, store, 80_000)
+    assert len(rows) == 2 and [r[1] for r in rows].count(True) == 1
+    assert "可用交易額度" in next(r[2] for r in rows if not r[1])
+
+
+def test_simultaneous_signals_both_enter_with_enough_funds(settings, store):
+    # 兩筆合計約 10.1 萬，剛好夠；第一筆如果被重複計算，第二筆就會被誤擋
+    assert [r[1] for r in _two_breakouts(settings, store, 105_000)] == [True, True]
+
+
+def test_holiday_file_covers_2027():
+    from datetime import date
+    from app.config import ROOT
+    from app.scheduler.calendar import TradingCalendar
+    cal = TradingCalendar.from_csv(ROOT / "config" / "holidays.csv")
+    assert cal.covers_year(2027) and cal.next_trading_day(date(2026, 12, 31)) == date(2027, 1, 4)
+    assert cal.next_trading_day(date(2027, 2, 1)) == date(2027, 2, 11)       # 農曆年前兩天只辦交割，沒有交易

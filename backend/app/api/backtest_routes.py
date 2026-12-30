@@ -88,6 +88,7 @@ def register(app: FastAPI, trader: Trader, guard) -> None:
         """補上這份結果用到的股票名稱（只讀本機快取）。選股時查到的名稱存在 meta，下市股票也有。"""
         meta = res.get("meta") or {}
         used = {t["code"] for t in res.get("trades") or []}
+        used |= {x["code"] for x in (res.get("short_of_funds") or []) + (res.get("signals") or [])}
         used |= {c for per in (meta.get("picks") or {}).values() for lst in per.values() for c in lst}
         known = {**names_cache.names(), **{i["code"]: i["note"] for i in trader.watchlist_state()["items"] if i.get("note")},
                  **(meta.get("names") or {})}

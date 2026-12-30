@@ -272,6 +272,9 @@ class Store:
             return self._rows("SELECT * FROM trades WHERE trade_date>=? ORDER BY exit_ts", (since,))
         return self._rows("SELECT * FROM trades ORDER BY exit_ts")
 
+    def contract_names(self) -> Dict[str, str]:
+        return {r["code"]: r["name"] for r in self._rows("SELECT code, name FROM contracts WHERE name != ''")}
+
     def risk_events(self, day: date) -> List[Dict[str, Any]]:
         return self._rows("SELECT * FROM risk_events WHERE trade_date=? ORDER BY ts DESC", (day,))
 

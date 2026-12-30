@@ -9,7 +9,7 @@
          @pointerdown="move" @pointermove="move" @pointerleave="at = null" @keydown.left.prevent="key(-1)" @keydown.right.prevent="key(1)">
       <g v-for="t in ticks" :key="t">
         <line :x1="L" :x2="W - R" :y1="y(t)" :y2="y(t)" :class="t === 0 ? 'zero' : 'grid'" />
-        <text :x="W - R + 6" :y="y(t) + 5" class="axis">{{ label(t) }}</text>
+        <text :x="W - R + 6" :y="y(t) + 5" class="axis">{{ moneyLabel(t) }}</text>
       </g>
       <line v-if="splitX != null" :x1="splitX" :x2="splitX" :y1="T" :y2="H - B" class="split" />
       <polyline :points="line" class="line" />
@@ -22,7 +22,7 @@
     <div class="facts small">
       <span>期間 <b class="num">{{ pts[0]?.trade_date }}～{{ pts[pts.length - 1]?.trade_date }}</b></span>
       <span>最高 <b class="num" :class="pnlClass(peak.cum)">{{ money(peak.cum) }}</b><span class="muted">（{{ peak.day }}）</span></span>
-      <span>最大回撤 <b class="num" :class="pnlClass(dd.value)">{{ money(dd.value) }}</b><span v-if="dd.value" class="muted">（{{ dd.from }}～{{ dd.to }}）</span></span>
+      <span>最大回撤（按日算） <b class="num" :class="pnlClass(dd.value)">{{ money(dd.value) }}</b><span v-if="dd.value" class="muted">（{{ dd.from }}～{{ dd.to }}）</span></span>
     </div>
   </div>
 </template>
@@ -30,6 +30,7 @@
 <script setup>
 // 累積淨損益曲線：從 0 開始，點按或滑過可看每一天
 import { computed, ref, watch } from 'vue'
+import { moneyLabel, moneyTicks, pickIndexes, shortDate } from '../chart.js'
 import { money, pnlClass } from '../store.js'
 
 const props = defineProps({ daily: { type: Array, default: () => [] }, split: String })
@@ -42,17 +43,7 @@ const pts = computed(() => { let c = 0; return props.daily.map((d) => ({ ...d, c
 const idx = computed(() => at.value ?? pts.value.length - 1)
 const cur = computed(() => pts.value[idx.value])
 
-// 刻度取整數（1、2、5 × 10 的次方），一定包含 0
-const ticks = computed(() => {
-  const v = [0, ...pts.value.map((p) => p.cum)]
-  const lo = Math.min(...v), hi = Math.max(...v)
-  const raw = (hi - lo || 1000) / 4
-  const p = 10 ** Math.floor(Math.log10(raw))
-  const step = [1, 2, 5, 10].find((k) => k * p >= raw) * p
-  const out = []
-  for (let t = Math.floor(lo / step) * step; t < hi + step; t += step) out.push(Math.round(t))
-  return out
-})
+const ticks = computed(() => moneyTicks(pts.value.map((p) => p.cum)))
 const y = (v) => {
   const a = ticks.value[0], b = ticks.value[ticks.value.length - 1]
   return T + (H - T - B) * (1 - (v - a) / (b - a || 1))
@@ -64,13 +55,10 @@ const splitX = computed(() => {
   const i = pts.value.findIndex((p) => p.trade_date > props.split)
   return i <= 0 ? null : (x(i - 1) + x(i)) / 2
 })
-// 橫軸最多標 5 個日期；頭尾靠邊對齊才不會被切掉
+// 頭尾的日期靠邊對齊才不會被切掉
 const dates = computed(() => {
   const n = pts.value.length
-  if (!n) return []
-  const k = Math.min(5, n)
-  const idx = [...new Set(Array.from({ length: k }, (_, j) => Math.round(((n - 1) * j) / Math.max(1, k - 1))))]
-  return idx.map((i, j) => ({ i, text: pts.value[i].trade_date.slice(5).replace('-', '/'),
+  return pickIndexes(n).map((i, j) => ({ i, text: shortDate(pts.value[i].trade_date),
     anchor: n === 1 ? 'middle' : j === 0 ? 'start' : i === n - 1 ? 'end' : 'middle' }))
 })
 // 從 0 開始算，一開始就賠也算回撤
@@ -85,8 +73,6 @@ const walk = computed(() => {
 })
 const peak = computed(() => walk.value.top)
 const dd = computed(() => walk.value.worst)
-const label = (v) => (Math.abs(v) >= 10000 ? `${+(v / 10000).toFixed(1)}萬` : v.toLocaleString('zh-TW'))
-
 function move(e) {
   const r = svg.value.getBoundingClientRect()
   const px = ((e.clientX - r.left) / r.width) * W

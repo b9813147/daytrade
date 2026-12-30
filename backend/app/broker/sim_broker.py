@@ -28,6 +28,7 @@ class _SimOrder:
 
 class SimBroker(Broker):
     name = "sim"
+    margin_is_local = True
 
     def __init__(self, specs: Dict[str, ContractSpec], clock, capital: float = 1_000_000,
                  slippage_ticks: int = 1, margin_rate: float = 1.0):

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from .broker.base import Broker, BrokerError, BrokerListener, FillEvent, OrderUpdate
@@ -32,6 +32,7 @@ from .strategy.engine import StrategyEngine, build_strategies
 
 log = logging.getLogger(__name__)
 
+CLOSING_AUCTION = time(13, 25)          # 收盤集合競價開始
 PHASE_ORDER = [Phase.CLOSED, Phase.PREOPEN, Phase.SUBSCRIBE, Phase.FUTURES_OPEN, Phase.STOCK_OPEN, Phase.TRADING,
                Phase.EXIT_ONLY, Phase.FLATTEN_1, Phase.FLATTEN_2, Phase.FLATTEN_3, Phase.VERIFY, Phase.POST]
 
@@ -133,7 +134,8 @@ class Trader(BrokerListener):
         """存下新的監控清單。還沒開始當天的準備（啟動檢查、訂閱）就馬上套用，否則下一個交易日生效。
         回傳是否已經套用。"""
         self.store.set_setting("watchlist", items, self.clock.now())
-        idle = self.phase in (None, Phase.CLOSED) and not self.subscribed and not self.book.open_positions()
+        idle = (self.phase is Phase.CLOSED or self.phase is None and not self.subscribed) \
+            and not self.book.open_positions()
         if idle:
             self.watch = self._load_watch()
             self.codes = [w.code for w in self.watch]
@@ -212,8 +214,8 @@ class Trader(BrokerListener):
     async def _handle(self, kind: str, payload: Any) -> None:
         if kind == "tick":
             tick: Tick = payload
-            if tick.code not in self.specs:
-                return
+            if tick.code not in self.specs or self.phase in (Phase.POST, Phase.CLOSED):
+                return                                   # 結算後還會收到盤後定價交易的成交，不屬於當沖
             bars = self.feed.on_tick(tick)
             if tick.simtrade:
                 return
@@ -289,10 +291,14 @@ class Trader(BrokerListener):
         opened = self.feed.underlying_opened.get(underlying, False) if underlying in self.feed.underlying_last else True
         spec = self.specs.get(sig.code)
         side_block = self._side_block(spec, sig.side)
+        if sig.alert_only:
+            await self._notify_late_signal(sig, now, side_block)
+            return
         qty = self.settings.risk.max_qty_per_order
         order_value = counter * spec.multiplier * qty if counter is not None and spec is not None else None
         # 先賣後買：額度通常也會占用，兩個方向都檢查
-        available = self.margin.available if self.margin.equity > 0 else None
+        margin, reserved = await self._funds_now()
+        available = margin.available - reserved if margin.equity > 0 else None
         open_count = len(self.book.open_positions()) + len(
             [o for o in self.exec.working(entry=True) if self.book.get(o.code) is None])
         ctx = EntryContext(
@@ -300,7 +306,7 @@ class Trader(BrokerListener):
             has_position_in_code=self.book.get(sig.code) is not None,
             has_working_entry=self.exec.has_working_entry(sig.code), slippage_ticks=slip, best_level_qty=best_qty,
             volume_5m=self.feed.volume_5m(sig.code, now),
-            margin_usage_pct=self.margin.usage_pct if self.margin.equity > 0 else None,
+            margin_usage_pct=100.0 * (margin.initial_margin + reserved) / margin.equity if margin.equity > 0 else None,
             underlying_open=opened, code=sig.code, side_block=side_block, order_value=order_value,
             available_funds=available,
         )
@@ -310,7 +316,7 @@ class Trader(BrokerListener):
         self.engine.signal_result(sig, decision.ok)
         self.bus.publish("signal", sig.to_dict(),
                          message=f"訊號 {sig.code} {sig.side.label} {sig.price}：{decision.reason}")
-        text = (f"新訊號：{sig.code} {sig.side.label}單 @ {sig.price}（停損 {sig.stop}／停利 {sig.target}）\n"
+        text = (f"新訊號：{self._label(sig.code)} {sig.side.label}單 @ {sig.price}（停損 {sig.stop}／停利 {sig.target}）\n"
                 f"{sig.reason}\n"
                 f"風控：{'通過' if decision.ok else '擋下，未送委託：' + decision.reason}")
         if not decision.ok:
@@ -321,6 +327,39 @@ class Trader(BrokerListener):
             await self.notifier.info(text)
         else:
             await self.notifier.info(text + "\n自動下單：關閉，只發訊號")
+
+    async def _funds_now(self) -> Tuple[MarginInfo, float]:
+        """下單前的資金與在途進場委託占用的金額。對帳每 60 秒才更新一次額度，連續兩個訊號會用到舊數字；
+        本機撮合查額度不用連線，直接查最新的。"""
+        filled = set()
+        if self.broker.margin_is_local:
+            self.margin = await self._call(self.broker.margin)
+            # 已成交但回報還在排隊的委託，額度已經扣過了，不能再算一次
+            filled = {p.code for p in await self._call(self.broker.positions)}
+        reserved = 0.0
+        for o in self.exec.working(entry=True):
+            if o.code in filled:
+                continue
+            price = o.price or self.feed.last_price(o.code) or 0.0
+            spec = self.specs.get(o.code)
+            reserved += price * o.remaining * (spec.multiplier if spec else 1000)
+        return self.margin, reserved
+
+    def _label(self, code: str) -> str:
+        name = getattr(self.specs.get(code), "name", "")
+        return f"{name} {code}" if name and name != code else code
+
+    async def _notify_late_signal(self, sig: Signal, now: datetime, side_block: str) -> None:
+        """過了最後進場時間的訊號：存起來、顯示、送 Telegram，絕不下單。"""
+        sig.risk_ok, sig.risk_reason = False, "已過進場時間，只通知不下單" + (f"（{side_block}）" if side_block else "")
+        self.store.insert_signal(sig, now.date())
+        self.bus.publish("signal", sig.to_dict(),
+                         message=f"訊號 {self._label(sig.code)} {sig.side.label} {sig.price}：{sig.risk_reason}")
+        ratio = sig.indicators.get("vol_ratio")
+        await self.notifier.info(
+            f"訊號（只通知，不下單）：{self._label(sig.code)} {sig.side.label} @ {sig.price}\n"
+            f"{sig.reason}{f'（{ratio} 倍）' if ratio else ''}\n參考停損 {sig.stop}／停利 {sig.target}"
+            + (f"\n注意：{side_block}" if side_block else ""))
 
     async def _on_trade_closed(self, t: ClosedTrade, purpose: Purpose) -> None:
         now = self.clock.now()
@@ -472,6 +511,7 @@ class Trader(BrokerListener):
             else:
                 await self.notifier.info("收盤確認：今天的當沖部位已全部平倉")
         elif phase is Phase.POST:
+            self.risk.blocks.pop("stale", None)
             if self.risk.state is SystemState.FLATTEN and not self.book.open_positions():
                 self.risk.state, self.risk.state_reason = SystemState.NORMAL, "今日已收盤"
             await self._end_of_day()
@@ -690,9 +730,16 @@ class Trader(BrokerListener):
             self.risk.block("subscribe", f"訂閱報價失敗：{exc}")
             await self.notifier.urgent(f"訂閱報價失敗：{exc}")
 
+    def _quotes_expected(self, now: datetime) -> bool:
+        """現在應該要有逐筆成交。13:25 起是收盤集合競價，只在 13:30 撮合一次，沒有報價是正常的。"""
+        return (self.phase in (Phase.TRADING, Phase.EXIT_ONLY, Phase.FLATTEN_1, Phase.FLATTEN_2, Phase.FLATTEN_3)
+                and now.time() < CLOSING_AUCTION)
+
     def _check_stale(self, now: datetime) -> None:
-        if not self.subscribed or self.phase not in (Phase.TRADING, Phase.EXIT_ONLY, Phase.FLATTEN_1,
-                                                     Phase.FLATTEN_2, Phase.FLATTEN_3):
+        if not self._quotes_expected(now):
+            self.risk.blocks.pop("stale", None)          # 盤中留下的中斷警示，收盤後不再有意義
+            return
+        if not self.subscribed:
             return
         limit = self.settings.risk.stale_quote_seconds
         age = self.feed.seconds_since_tick(now)
@@ -907,6 +954,9 @@ class Trader(BrokerListener):
         realized, unrealized = self.book.realized_net, self.book.unrealized_total()
         risk = self.risk.snapshot()
         risk["rearm"] = self.safe_rearm_status()
+        funnel = self.engine.funnel(self.codes, prices, self.ctx, len(self.book.open_positions()))
+        if not (self.phase and self.phase.allows_entry):      # 不能進場的時段，沒有「接近條件」可言
+            funnel["near"], funnel["near_codes"] = 0, []
         return {
             "now": now.isoformat(timespec="seconds"),
             "trade_date": self.trade_date.isoformat() if self.trade_date else None,
@@ -919,11 +969,15 @@ class Trader(BrokerListener):
             "risk": risk,
             "pnl": {"realized": round(realized), "unrealized": round(unrealized),
                     "total": round(realized + unrealized), "costs": round(self.book.total_costs)},
-            "funnel": self.engine.funnel(self.codes, prices, self.ctx, len(self.book.open_positions())),
+            "funnel": funnel,
+            "signals": [{"id": x.id, "ts": x.ts.isoformat(), "code": x.code, "name": getattr(self.specs.get(x.code), "name", ""),
+                         "side": x.side.value, "price": x.price, "risk_ok": x.risk_ok, "risk_reason": x.risk_reason}
+                        for x in sorted(self.engine.signals_today, key=lambda x: x.ts, reverse=True)[:50]],
             "positions": self.positions(),
             "working_orders": [o.to_dict() for o in self.exec.working()],
             "alerts": self.notifier.pending(),
             "quote_age_s": round(age, 1) if age is not None else None,
+            "quotes_expected": self._quotes_expected(now),
             "quote_stale_after_s": self.settings.risk.stale_quote_seconds,
             "heartbeat": self.last_heartbeat.isoformat(timespec="seconds") if self.last_heartbeat else None,
             "margin": {"equity": self.margin.equity, "available": self.margin.available,
