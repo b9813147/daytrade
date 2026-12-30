@@ -64,6 +64,8 @@ class ExecutionService:
         self._orphans: Dict[str, List[Tuple[datetime, object]]] = {}
         self._replace: Dict[str, Purpose] = {}         # 刪單成功後要改送市價的委託
         self._failed_exit_positions: set[Tuple[str, datetime]] = set()
+        self._flatten_retried: set[Tuple[str, datetime]] = set()   # 收盤前強制平倉已經重試過的持倉
+        self.flatten_stage = 0                                     # 今天收盤前強制平倉進行到第幾段（換日歸零）
         self.orders_enabled = True
         self.on_closed: Optional[Callable[[ClosedTrade, Purpose], Awaitable[None]]] = None
 
@@ -101,9 +103,13 @@ class ExecutionService:
         self._remember_failed_exit(order)
         first = block_key not in self.risk.blocks
         self.risk.block(block_key, f"{order.code} {order.purpose.label}委託被拒：{reason}")
-        text = message or (f"{order.code} {order.purpose.label}委託被拒：{reason}；"
-                           "系統已暫停新進場，不自動重送")
-        await (self.notifier.urgent if first else self.notifier.warning)(text)
+        text = message or f"{order.code} {order.purpose.label}委託被拒：{reason}；系統已暫停新進場，不自動重送"
+        pos = self.book.get(order.code) if order.purpose.is_exit else None
+        final = False
+        if pos is not None:
+            final = (pos.code, pos.opened_at) in self._flatten_retried or self.flatten_stage >= 3
+            text += "。不會再試，請立刻手動平倉" if final else "；收盤前強制平倉時會再試一次"
+        await (self.notifier.urgent if first or final else self.notifier.warning)(text)
 
     def today_orders(self) -> List[Dict]:
         return [o.to_dict() for o in sorted(self.orders.values(), key=lambda o: o.created_at, reverse=True)]
@@ -194,7 +200,11 @@ class ExecutionService:
         if purpose in (Purpose.MANUAL, Purpose.EMERGENCY):
             self._failed_exit_positions.discard(failed_key)  # 使用者明確要求時才重試
         elif failed_key in self._failed_exit_positions:
-            return None
+            # 被拒後不自動重送；只有收盤前強制平倉可以再試一次，避免部位留過收盤
+            if purpose is not Purpose.FLATTEN or failed_key in self._flatten_retried:
+                return None
+            self._flatten_retried.add(failed_key)
+            self._failed_exit_positions.discard(failed_key)
         if not self.orders_enabled:
             await self.notifier.urgent(f"{pos.code} 需要出場（{reason}），但自動下單未開啟，請手動平倉")
             return None
@@ -253,6 +263,8 @@ class ExecutionService:
     # ---- 強制平倉 ----
     async def flatten(self, stage: int, purpose: Purpose = Purpose.FLATTEN, reason: str = "收盤前強制平倉") -> int:
         """stage 1：對手價；2：再靠 2 檔；3：市價。回傳還有幾檔持倉。"""
+        if purpose is Purpose.FLATTEN:
+            self.flatten_stage = stage
         await self.cancel_entries()
         for pos in self.book.open_positions():
             if stage == 1:

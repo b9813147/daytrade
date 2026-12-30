@@ -453,6 +453,7 @@ class Trader(BrokerListener):
         self.exec.orders.clear()
         self.exec.meta.clear()
         self.exec.by_broker.clear()
+        self.exec.flatten_stage = 0
         self.phase = None
         self.ready = False
         self.subscribed = False

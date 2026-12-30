@@ -111,7 +111,49 @@ def test_rejected_order_is_not_resent(settings, store):
     failed = [o for o in store.orders(DAY) if o["status"] == "failed"]
     assert len(failed) == 1 and "可用額度不足" in failed[0]["note"]
     assert any("委託被拒" in m for m in trader.notifier.sent_log)
-    assert trader.book.open_positions() == []                         # 之後的時段仍會平倉
+    assert any("強制平倉時會再試一次" in m for m in trader.notifier.sent_log)
+    assert trader.book.open_positions() == []                         # 被拒後鎖住，到收盤前強制平倉才再試
+    trades = store.trades(day=DAY)
+    assert len(trades) == 1 and trades[0]["exit_ts"] >= at(13, 15).isoformat()
+    assert trader.broker.place_calls == 2
+
+
+def _always_rejected(settings, store, monkeypatch, first_at=None):
+    """從 first_at 開始，平倉委託一律被拒。first_at 有給就先手動平倉一次。"""
+    from app.broker.base import BrokerRejected
+    from app.broker.sim_broker import SimBroker
+    calls = []
+
+    def reject(self, req):
+        calls.append(self.clock.now())
+        raise BrokerRejected("測試拒單")
+
+    monkeypatch.setattr(SimBroker, "place_order", reject)
+
+    async def setup(trader, broker):
+        await open_position(trader, broker, "AAAR1", Action.SELL, 1, 500.0)
+
+    async def close(trader, broker):
+        await trader.close_position("AAAR1")
+
+    hooks = {at(10, 0, 1): setup}
+    if first_at:
+        hooks[first_at] = close
+    trader = run(settings, store, flat_ticks(), hooks=hooks)
+    assert len(trader.book.open_positions()) == 1
+    return calls, trader.notifier
+
+
+def test_flatten_retries_only_once_then_asks_for_help(settings, store, monkeypatch):
+    calls, notifier = _always_rejected(settings, store, monkeypatch, at(10, 0, 3))
+    assert [c.strftime("%H:%M") for c in calls] == ["10:00", "13:15"]           # 原本一次＋強制平倉再試一次
+    assert any("[緊急]" in m and "請立刻手動平倉" in m for m in notifier.sent_log)
+
+
+def test_first_rejection_during_flatten_is_retried_next_stage(settings, store, monkeypatch):
+    calls, notifier = _always_rejected(settings, store, monkeypatch)
+    assert [c.strftime("%H:%M") for c in calls] == ["13:15", settings.schedule.flatten_2]
+    assert any("[緊急]" in m and "請立刻手動平倉" in m for m in notifier.sent_log)
 
 
 def test_missing_ack_is_queried_not_resent(settings, store):
